@@ -1,0 +1,44 @@
+# Secrets & Environment (NEVER COMMIT — instant hackathon disqualification!)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local AI Review Bundles (never push scratch review dumps)
+reviews/
+*_review.txt
+
+# Runtime Vault, Databases, Snapshots, Audit Logs & Kill Sentinel
+vault/
+audit/*
+!audit/trap_pack_run.jsonl
+quarantine/
+*.db
+!data/retraction_index.db
+*.db-wal
+*.db-shm
+.KILL_SWITCH
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / OS / Editor
+node_modules/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.tmp
