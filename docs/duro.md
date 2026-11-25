@@ -2,7 +2,7 @@
 
 > **Owner:** Durotoluwa Taiwo (`@taiwodurotoluwa-svg`)  
 > **Scope:** `/litsentinel/**`, `/sandbox_inbox/**`, `/trap_pack/**`, `/data/**`, `/tests/**`, `/scripts/**`, `/requirements*.txt`, `/Dockerfile`, `/watchlist.yaml`  
-> **Canonical Reference:** [`../SPEC.md`](../SPEC.md) (v2.1 Frozen)
+> **Canonical Reference:** [`../SPEC.md`](../SPEC.md) (v2.2 Frozen)
 
 ---
 
@@ -10,7 +10,7 @@
 - **PDF `3 Tr` Invisible Text:** Use PyMuPDF `page.get_texttrace()` checking `item["type"] == 3` (`page.get_text("dict")` does NOT expose `3 Tr`!).
 - **Split SQLite + Online Backup:** `vault/control.db` (`runs`, `patrol_queue`, `approvals`) is NEVER rolled back; `vault/vault.db` snapshots & restores strictly via `sqlite3.Connection.backup()` inside the commit mutex (zero Windows `WAL` corruption / `PermissionError`).
 - **Warm `ParserSupervisor`:** One reusable single-worker process spawned once at startup (pre-importing `fitz`/`bs4`), passing input path + output via temp JSON file + `Pipe` signal (never `multiprocessing.Queue` for large payloads). Guard CLI entrypoints with `if __name__ == "__main__":`.
-- **TLS-Safe SSRF:** Implement `SSRFGuardedBackend(httpcore.AsyncNetworkBackend)` wrapping `httpcore.AnyIOBackend` overriding `connect_tcp` so `httpcore`'s `start_tls(server_hostname=original_host)` stays untouched.
+- **TLS-Safe SSRF:** Implement `SSRFGuardedBackend(httpcore.AsyncNetworkBackend)` wrapping `httpcore.AnyIOBackend` overriding `connect_tcp` and mount it via a ~15-line `httpx.AsyncBaseTransport` wrapper around `httpcore.AsyncConnectionPool(network_backend=SSRFGuardedBackend(), ssl_context=...)` *(never `httpx.AsyncHTTPTransport(network_backend=...)`, which raises `TypeError`)* so `httpcore`'s `start_tls(server_hostname=original_host)` stays untouched.
 - **Unified LLM Client:** ONE ~80-line async `httpx` OpenAI-compatible Chat Completions client covering Gemini, Groq, and Ollama (`<50ms` cancellation on `asyncio.Task.cancel()`).
 - **Cross-Platform Audit Chain:** POSIX `/` relative paths, `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=True)`, `\n` line endings, serialized behind one `asyncio.Lock`, `os.fsync()` on terminal events. Every entry MUST carry `"stage"` and `"budget_snapshot"`.
 
@@ -23,7 +23,7 @@
 - [ ] Split SQLite `WAL` schemas (`vault/control.db` + `vault/vault.db` including `paper_references`) + online `sqlite3.Connection.backup()` snapshot/restore helper.
 - [ ] `PolicyEngine`: `Path.resolve().is_relative_to()` + `os.path.islink()` segment guard, 3-tier tool checks, Tier-1 rate/sanity caps (`approval <= 1`, `0 if tainted`, `deadline <= 3`), unified `SecretScrubber` (exact + base64 + URL-encoded env secrets across all 4 sinks).
 - [ ] Cross-platform `KillCoordinator` (`SIGINT`/`SIGTERM`, `.KILL_SWITCH`, CLI, `POST /api/v1/kill` — NO `SIGUSR1`!), commit mutex, single-active-run lock (`409 Conflict` / `423 Locked`), serialized SHA-256 `AuditChain` emitting `stage` + `budget_snapshot` + genesis/tombstone hashes.
-- [ ] Canonical FastAPI REST endpoints (§6.2) + strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; ...`) + same-origin CORS + `X-LitSentinel-Client` anti-CSRF check + static `/frontend` mount.
+- [ ] Canonical FastAPI REST endpoints (§6.2) + strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; ...`) + same-origin CORS + `X-LitSentinel-Client` anti-CSRF check (`content_type.startswith("application/json")`, accepting `{}` on bodyless POSTs) + static `/frontend` mount.
 - [ ] Real SSE stream (`GET /api/v1/runs/{run_id}/stream`) with `Last-Event-ID` / `?after_seq=N`, 15s heartbeats, all 6 event types, driven by a simulated 5s patrol runner so **Peace connects live at H12**.
 - [ ] **Verify:** `pytest tests/test_d1_*.py -v` passes (policy, path jail, symlink block, secret scrubber, hash chain, online `backup()`, single-run lock, SSE replay).
 
@@ -31,7 +31,7 @@
 - [ ] Warm single-worker `ParserSupervisor` (temp JSON + `Pipe`, 10s wall timeout, `.terminate()` + `.kill()` after 100ms, lazy respawn).
 - [ ] PDF forensics (`%PDF-`, max 120 pages, 2 MB text cap, `page.get_texttrace()` `3 Tr`, `<2pt`, luminance `<15`, clip/z-order, AcroForm/URI/XMP metadata, global Unicode `Cf` strip).
 - [ ] Email MIME sanitizer (max 50 parts, no remote images, `text/plain` vs `text/html` `MIME_PART_DIVERGENCE`, hidden CSS/HTML stripping, recursive `.pdf`/`.html`/`.txt` attachment sanitization depth `<= 2`).
-- [ ] `SSRFGuardedBackend(httpcore.AsyncNetworkBackend)` + hop-by-hop redirect validator (max 3 hops, `ip.is_global` IPv4/IPv6/CGNAT check, 5 MB/10s cap) + HTML sanitizer.
+- [ ] `SSRFGuardedBackend(httpcore.AsyncNetworkBackend)` mounted via `httpx.AsyncBaseTransport` + `httpcore.AsyncConnectionPool` + hop-by-hop redirect validator (max 3 hops, `ip.is_global` IPv4/IPv6/CGNAT check, 5 MB/10s cap) + HTML sanitizer.
 - [ ] Voice Transcript parser (`.txt`, `.vtt`, `.srt`, `.json`, UTF-8 + global Unicode `Cf`/bidi strip).
 - [ ] Quarantine pipeline populating `stripped_payloads_json`, `raw_preview_redacted`, `sanitized_preview`, `policy_rules_triggered_json`.
 - [ ] Live arXiv + RSS + local watch-folder connectors + all **9 seeded `sandbox_inbox/` fixtures** (ensuring `01_clean_baseline_paper.pdf` cites Baseline Study B by title+author+year only with NO DOI!).
@@ -53,7 +53,7 @@
 - [ ] SQLite-first `PendingCommitBundle` + commit mutex (`<10ms`) + deterministic file regeneration with strict escapers (BibTeX/LaTeX, `yaml.safe_dump` + stripped Markdown, RFC 5545 `.ics` CRLF escaper, `^[a-z0-9_]{3,64}$` citekey blocking Windows reserved names, 3× 25ms Windows `os.replace` retry).
 - [ ] Structured-JSON + Markdown Morning Digest writer (`GET /api/v1/vault/digest/latest`).
 - [ ] Safe-Mode Tier-2 Approval handlers (`vault/outbox_approved/*.eml`, `vault/archive_deleted/` + BibTeX regen + `APPROVAL_EXECUTED` audit entry).
-- [ ] Two-Mode Kill Switch (`halt_keep_checkpoints` & `halt_and_rollback_run`) + Cryptographic Tombstone Receipt + checkpoint `Resume`.
+- [ ] Two-Mode Kill Switch (`halt_keep_checkpoints` resetting `IN_PROGRESS → PENDING`; `halt_and_rollback_run` restoring `vault.db` via `backup()` and resetting ALL `patrol_queue` rows for `run_id` → `PENDING`) + Cryptographic Tombstone Receipt + checkpoint `Resume`.
 - [ ] Full `litsentinel` CLI (`patrol`, `demo --sandbox --fresh`, `kill [--rollback]`, `resume`, `replay`, `audit verify`, `sync-rw`).
 - [ ] **Sync Gate (H36–H42):** Full live E2E cutover verified with Peace's frontend!
 

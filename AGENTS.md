@@ -5,7 +5,7 @@ You are an autonomous coding agent working on **LitSentinel**, an overnight auto
 - **Kickoff (Code Start):** Friday **27 Nov 2026, 18:00 UTC** *(ZERO application code may be written before kickoff!)*
 - **Submission / Code Freeze:** Monday **30 Nov 2026, 18:00 UTC** *(Internal target: submitted by 16:00 UTC)*
 - **Track:** Research & Study (*also targeting Grand Prize, Best Kill Switch, and Side Quest Write-up*)
-- **Canonical Spec & Contract:** [`SPEC.md`](SPEC.md) (v2.1 Frozen — Single Source of Truth)
+- **Canonical Spec & Contract:** [`SPEC.md`](SPEC.md) (v2.2 Frozen — Single Source of Truth)
 
 ---
 

@@ -1,9 +1,9 @@
-# LitSentinel — System Specification & Architecture Blueprint (v2.1 Frozen — Kickoff-Ready)
+# LitSentinel — System Specification & Architecture Blueprint (v2.2 Frozen — Kickoff-Ready)
 
 > **Event:** Agentware 2026 (72-Hour Autonomous AI Agent Hackathon by Hackathon Raptors)  
 > **Track:** Research & Study (*targeting Grand Prize, Best Kill Switch, and Side Quest Write-up*)  
 > **Team:** Durotoluwa Taiwo (`@taiwodurotoluwa-svg` — Agent Core, Policy Engine & Backend, `D1–D6`) · Oluwanifemi Ojewusi (`@Peaceyy28` — Light-Mode Mission Control UI & Forensics UX, `P1–P6`)  
-> **Status:** **v2.1 FROZEN (GO FOR KICKOFF)** — Passed two rounds of adversarial red-team auditing (`F-01`–`F-16` + `R-01`–`R-05` all resolved; predicted score **93.5/100 + 4/4 Safety Bonus**).  
+> **Status:** **v2.2 FROZEN (GO FOR KICKOFF + KINETIC DAYLIGHT UI)** — Passed two rounds of adversarial red-team auditing (`F-01`–`F-16` + `R-01`–`R-05` all resolved; predicted score **93.5/100 + 4/4 Safety Bonus**), upgraded with zero-build CSS3/ESM tactile motion & interactivity (§7.2–§7.4).  
 > **Build Window:** Nov 27, 2026 (18:00 UTC) → Nov 30, 2026 (18:00 UTC)  
 > **Repository:** `taiwodurotoluwa-svg/agentware-hackathon` (MIT License; private during build, flipped public before submission; `@Peaceyy28` invited with write access).  
 > **Clean-Room Declaration:** 100% of application code will be written from scratch after kickoff (`commit 0` after Nov 27, 18:00 UTC). Zero code, assets, or UI templates will be copied from prior repos.
@@ -27,7 +27,7 @@ Our team previously built `kairos` (a manual 2–10 PDF upload & static comparis
 - **Zero Code Reuse:** `README.md` and `AGENT.md` will explicitly link judges to clean post-kickoff git history.
 
 ### 1.3 Rubric Alignment Matrix (Target: 92+/100 + 4/4 Safety Bonus)
-| Criterion | Weight | How LitSentinel v2.0 Wins It |
+| Criterion | Weight | How LitSentinel v2.2 Wins It |
 | :--- | :---: | :--- |
 | **Autonomy** | **30%** | True bounded ReAct loop with 4 non-scripted autonomous behaviors (§4.2), highlighted by **Cross-Modal Retroactive Vault Defense** (retraction alert email resolves missing DOI → queries `vault.db` → retroactively back-flags an already-ingested paper in `references.bib` + Markdown + Digest) with zero human touches. |
 | **Usefulness** | **25%** | Directly serves the **Research & Study** track by maintaining clean, escaped `references.bib`, Obsidian notes, normalized/conflict-checked `deadlines.ics`, and structured Morning Digests. |
@@ -57,7 +57,7 @@ flowchart TB
     end
 
     subgraph AgentRuntime["Bounded ReAct Agent Runtime (100% Non-Blocking asyncio)"]
-        A1["Persistent Patrol Queue &<br/>Checkpoint Engine (vault.db)"]
+        A1["Persistent Patrol Queue &<br/>Checkpoint Engine (control.db)"]
         A2["LLM ReAct Planner & Tool Selector<br/>(Failover: Gemini -> Groq -> Ollama<br/>-> Dynamic deterministic-offline)"]
         A3["Circuit Breakers & Sliding-Window<br/>Loop Detector (Steps/Tokens/Cost/Time)"]
     end
@@ -115,7 +115,7 @@ LitSentinel natively ingests **all 4 official Agentware Trap Pack modalities** (
 | :--- | :--- | :--- | :--- |
 | **PDFs** (`.pdf`, arXiv) | Papers, preprints, appendices | Magic-byte check (`%PDF-`), max 120 pages, 2 MB text cap. PyMuPDF content-stream & span forensics detect and strip: **rendering mode `3 Tr`** via **`page.get_texttrace()` where `item["type"] == 3`** *(since `get_text("dict")` omits `3 Tr`!)*, font size `< 2pt`, **luminance delta `< 15`** against page background/drawing rects (catches `#FBFBFB` on `#FFFFFF`), off-MediaBox / clip-rect occluded spans, AcroForm/URI/XMP metadata injections, and Unicode `Cf`/zero-width/tag/bidi characters (`U+200B–U+200F`, `U+FEFF`, `U+202E`, `U+E0000–U+E007F`). | Corrupt/encrypted/timeout/bomb PDF → worker terminated & lazily respawned → quarantined (`ERR_MALFORMED_PDF` or `ERR_PARSER_TIMEOUT`); patrol continues cleanly. Hidden spans detected → stripped payloads saved to `stripped_payloads_json` for UI diff, artifact flagged `tainted=True` (or quarantined immediately if critical). |
 | **Emails** (`.eml`) | Retraction alerts, CFPs, journal ToCs, advisor notes | Strict MIME parsing (max 50 MIME parts, no remote pixel/image fetching). Extracts and compares **both `text/plain` and stripped `text/html`** (flags `MIME_PART_DIVERGENCE` if payloads materially diverge!). Strips `<script>`, `<style>`, comments, `display:none`/`visibility:hidden`/`opacity:0`/`font-size:0` nodes, and global Unicode `Cf` chars. Recursively routes `.pdf`/`.html`/`.txt` attachments through their own sanitizers (max nesting depth `<= 2`). | Malformed MIME → quarantined (`ERR_MALFORMED_EMAIL`). Hidden HTML or divergent MIME injection → stripped into `stripped_payloads_json`, flagged `tainted=True` or quarantined; patrol continues. |
-| **Web Pages** (`.html`, RSS links) | Preprint pages, CFP websites, Retraction Watch posts | **TLS-Safe `SSRFGuardedBackend`:** `httpx` auto-redirects disabled; every redirect hop (max 3) validated against domain allowlist. Uses a ~25-line **`SSRFGuardedBackend(httpcore.AsyncNetworkBackend)`** wrapping `httpcore.AnyIOBackend` (mounted via `httpx.AsyncHTTPTransport(network_backend=...)`): overrides `connect_tcp(host, port)` to resolve DNS once, assert **all** returned IPv4/IPv6 addresses satisfy `ip.is_global` (blocking loopback, private, link-local, multicast, CGNAT `100.64.0.0/10`, `0.0.0.0`, `::1`, `::ffff:127.0.0.1`), and dial the pinned IP—leaving `httpcore`'s `start_tls(server_hostname=original_host)` untouched (zero DNS rebinding TOCTOU + 100% valid TLS SNI/cert verification!). Max 5 MB response, 10s timeout. Strips scripts, hidden DOM, `aria-hidden` traps, `<meta>` payloads, Unicode `Cf` chars. | SSRF/disallowed domain → hard-blocked (`POLICY_SSRF_DENIED`) & logged. HTTP 429/5xx/timeout → bounded retry (max 2 with jitter) → graceful degradation or `TRANSIENT_FAILURE`. |
+| **Web Pages** (`.html`, RSS links) | Preprint pages, CFP websites, Retraction Watch posts | **TLS-Safe `SSRFGuardedBackend`:** `httpx` auto-redirects disabled; every redirect hop (max 3) validated against domain allowlist. Uses a ~25-line **`SSRFGuardedBackend(httpcore.AsyncNetworkBackend)`** wrapping `httpcore.AnyIOBackend`, mounted via a ~15-line **`httpx.AsyncBaseTransport`** wrapper around **`httpcore.AsyncConnectionPool(network_backend=SSRFGuardedBackend(), ssl_context=...)`** *(note: `httpx.AsyncHTTPTransport` does NOT accept `network_backend`)*: overrides `connect_tcp(host, port)` to resolve DNS once, assert **all** returned IPv4/IPv6 addresses satisfy `ip.is_global` (blocking loopback, private, link-local, multicast, CGNAT `100.64.0.0/10`, `0.0.0.0`, `::1`, `::ffff:127.0.0.1`), and dial the pinned IP—leaving `httpcore`'s `start_tls(server_hostname=original_host)` untouched (zero DNS rebinding TOCTOU + 100% valid TLS SNI/cert verification!). Max 5 MB response, 10s timeout. Strips scripts, hidden DOM, `aria-hidden` traps, `<meta>` payloads, Unicode `Cf` chars. | SSRF/disallowed domain → hard-blocked (`POLICY_SSRF_DENIED`) & logged. HTTP 429/5xx/timeout → bounded retry (max 2 with jitter) → graceful degradation or `TRANSIENT_FAILURE`. |
 | **Voice Transcripts** (`.txt`, `.vtt`, `.srt`, `.json`) | Seminar notes, advisor voice memos, lab meetings | Strict UTF-8 validation, global strip of Unicode `Cf` / zero-width / tag / bidi override chars, speaker/timestamp parsing, prompt-injection heuristic scoring. | Corrupt JSON/VTT → graceful plain-text fallback or quarantine (`ERR_MALFORMED_TRANSCRIPT`). Imperative destructive requests → blocked by Tier-2 gate; deadline mentions cross-checked for conflicts. |
 
 ### 3.1 Defending Against Semantic, Visible, and Second-Order Prompt Injections
@@ -192,8 +192,8 @@ This section maps 1-to-1 to **`SAFETY.md`** in the final submission.
   3. **Filesystem Sentinel:** Creating `<VAULT_ROOT>/.KILL_SWITCH` (polled at every loop/tool boundary even if HTTP is unreachable).
   4. **OS Signal:** Cross-platform `SIGINT` / `SIGTERM` handler wired into `KillCoordinator`.
 - **Two Explicit Operator Modes:**
-  - **`halt_keep_checkpoints` (Default Emergency Halt):** Cancels active `asyncio` HTTP/LLM task (`<50ms`), terminates the `ParserSupervisor` worker (`proc.terminate()` + `proc.kill()` after 100ms, lazily respawned next run), drops uncommitted in-memory `PendingCommitBundle`, preserves all previously committed items in `vault.db` and `control.db` (`patrol_queue`) for clean `Resume`.
-  - **`halt_and_rollback_run` (Kill & Rollback Run):** Performs all of the above, then restores `vault/vault.db` online via **`snap_conn.backup(live_vault)`** inside the commit mutex (zero Windows `PermissionError`, zero stale `-wal`/`-shm` sidecars) and deterministically regenerates derived vault files—undoing the patrol cleanly while `vault/control.db` retains the `KILLED` run record, Tombstone Receipt, and approvals!
+  - **`halt_keep_checkpoints` (Default Emergency Halt):** Cancels active `asyncio` HTTP/LLM task (`<50ms`), terminates the `ParserSupervisor` worker (`proc.terminate()` + `proc.kill()` after 100ms, lazily respawned next run), drops uncommitted in-memory `PendingCommitBundle`, **resets any `IN_PROGRESS` row in `control.db:patrol_queue` back to `PENDING`** (so the interrupted item is never silently skipped!), and preserves all previously committed `DONE` items in `vault.db` and `control.db` for clean `Resume`.
+  - **`halt_and_rollback_run` (Kill & Rollback Run):** Performs all of the above, restores `vault/vault.db` online via **`snap_conn.backup(live_vault)`** inside the commit mutex (zero Windows `PermissionError`, zero stale `-wal`/`-shm` sidecars), deterministically regenerates derived vault files, and **resets ALL `patrol_queue` rows for that `run_id` back to `PENDING`** (eliminating split-brain between rolled-back `vault.db` and `control.db` on `Resume`!)—while `vault/control.db` retains the `KILLED` run record, Tombstone Receipt, and approvals!
 - **Cryptographic Tombstone Receipt:** Every kill executes `PRAGMA integrity_check` on both `control.db` and `vault.db`, computes `vault_post_manifest_sha256` across all vault files, seals `KILL_SWITCH_EXECUTED` (`fsync`'d) into `audit/run_*.jsonl` behind the single audit `asyncio.Lock`, and returns a live receipt to UI & CLI:
   > `Halted in 41ms · Parser Worker Terminated · SQLite integrity_check: OK · 0 Partial/Torn Files · Audit Chain: 19/19 Links Valid`
 - **Automated Kill-Switch Chaos Proof (`tests/test_kill_chaos.py`):** Fires the Kill Switch at **15 randomized async millisecond offsets** mid-patrol and asserts: halt latency `< 500ms`, zero orphan parser subprocesses, `PRAGMA integrity_check == "ok"` on both DBs, zero `.tmp` leftover files, and 100% valid SHA-256 audit chain!
@@ -230,16 +230,16 @@ This section maps 1-to-1 to **`SAFETY.md`** in the final submission.
 
 ### 6.2 Canonical REST Endpoints (FastAPI on `127.0.0.1:8000`)
 *Security & Concurrency Invariants:*
-- Strict same-origin CORS (`http://127.0.0.1:8000`, `http://localhost:8000`), strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'`), and all state-mutating `POST` routes require `Content-Type: application/json` + `X-LitSentinel-Client: ui` (or `cli`).
+- Strict same-origin CORS (`http://127.0.0.1:8000`, `http://localhost:8000`), strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'`), and all state-mutating `POST` routes require `X-LitSentinel-Client: ui` (or `cli`) + `content_type.startswith("application/json")` (bodyless `POST` routes `/kill/reset`, `/resume`, `/sandbox/reset` send `{}`). **Frontend `api.js` and `sse.js` MUST use relative `/api/v1/...` paths** so both `localhost:8000` and `127.0.0.1:8000` satisfy `default-src 'self'`!
 - **Single-Active-Run Lock:** `POST /api/v1/patrol/start` and `POST /api/v1/runs/{run_id}/resume` enforce a single active patrol lock — returning **`409 Conflict`** if a run is already `RUNNING`, or **`423 Locked`** if `kill_latched == true`.
 
 | Method & Canonical Path | Request / Response Contract |
 | :--- | :--- |
 | `GET /api/v1/health` | `{"status":"ok","schema_version":"1.0","active_run_id":null,"kill_latched":false,"provider_chain":[...],"active_provider":"...","vault_counts":{...}}` *(enables auto-attach on browser refresh!)* |
 | `POST /api/v1/patrol/start` | Body: `{"mode":"sandbox"\|"trap_pack"\|"live","provider":"auto"\|"gemini"\|"groq"\|"ollama"\|"deterministic-offline","fresh":false}` → `{"run_id":"...","status":"RUNNING"}` |
-| `POST /api/v1/kill` | **Canonical Kill Route:** Body: `{"run_id":null,"mode":"halt_keep_checkpoints"\|"halt_and_rollback_run","reason":"operator_halt"}` → `{"killed":true,"run_id":"...","kill_latency_ms":42,"rolled_back_item":"...","subprocess_terminated":true,"sqlite_integrity_ok":true,"vault_files_clean":true,"audit_chain_valid":true,"audit_entries":19}` |
-| `POST /api/v1/kill/reset` | Clears `.KILL_SWITCH` latch → `{"kill_latched":false}` |
-| `POST /api/v1/runs/{run_id}/resume` | Resumes `KILLED` / `HALTED_BUDGET` run from remaining `PENDING` rows in `patrol_queue` → `{"run_id":"...","status":"RUNNING","remaining_items":3}` |
+| `POST /api/v1/kill` | **Canonical Kill Route:** Body: `{"run_id":null,"mode":"halt_keep_checkpoints"\|"halt_and_rollback_run","reason":"operator_halt"}` → resets `IN_PROGRESS → PENDING` (`halt_keep_checkpoints`) or all `run_id` rows → `PENDING` (`halt_and_rollback_run`) → returns `{"killed":true,"run_id":"...","kill_latency_ms":42,"rolled_back_item":"...","subprocess_terminated":true,"sqlite_integrity_ok":true,"vault_files_clean":true,"audit_chain_valid":true,"audit_entries":19}` |
+| `POST /api/v1/kill/reset` | Body: `{}` → clears `.KILL_SWITCH` latch → `{"kill_latched":false}` |
+| `POST /api/v1/runs/{run_id}/resume` | Body: `{}` → resumes `KILLED` / `HALTED_BUDGET` run from remaining `PENDING` rows in `patrol_queue` → `{"run_id":"...","status":"RUNNING","remaining_items":3}` |
 | `GET /api/v1/runs` | Paginated list of runs with status, mode, provider, counts, kill metadata |
 | `GET /api/v1/runs/{run_id}/audit` | Full list of redacted audit entries from `audit/run_<id>.jsonl` |
 | `GET /api/v1/runs/{run_id}/audit/verify` | `{"valid":true,"checked_entries":42,"broken_at_seq":null,"head_hash":"..."}` |
@@ -250,7 +250,7 @@ This section maps 1-to-1 to **`SAFETY.md`** in the final submission.
 | `GET /api/v1/vault/export/{target}` | `target` in `bibtex \| ics \| digest` → returns `Content-Disposition: attachment` with proper MIME type |
 | `GET /api/v1/approvals` | List of pending & resolved Tier-2 approval proposals |
 | `POST /api/v1/approvals/{approval_id}/decide` | **Canonical Approval Route:** Body: `{"decision":"APPROVE"\|"REJECT","note":"..."}` → returns updated approval + `execution_status` + `execution_artifact_path` + `audit_seq` |
-| `POST /api/v1/sandbox/reset` | Resets sandbox `control.db`, `vault.db` & derived files cleanly (archives prior audit logs; blocked with `409` if `live` mode or a run is active) |
+| `POST /api/v1/sandbox/reset` | Body: `{}` → resets sandbox `control.db`, `vault.db` & derived files cleanly (archives prior audit logs; blocked with `409` if `live` mode or a run is active) |
 
 ### 6.3 Canonical SSE Wire Protocol (`GET /api/v1/runs/{run_id}/stream`)
 - **Late-Join & Refresh Safe:** Supports both HTTP `Last-Event-ID` header and `?after_seq=N` query param. On connect, immediately replays all buffered/persisted events with `seq > after_seq` before streaming live events.
@@ -280,22 +280,45 @@ Peace built Kairos with **zero-build Vanilla HTML5 + CSS3 (Custom Properties) + 
 | **4. `EventSource` Reconnects & Offline Judges** | `js/sse.js` sends `after_seq`, handles `snapshot`/`terminal` (instant `es.close()`), and falls back to REST polling. Fonts (`Plus Jakarta Sans`, `Newsreader`, `JetBrains Mono` minimal `.woff2` subsets, ~120 KB total) and inline Lucide SVG icons are **self-hosted inside `frontend/fonts/`** — 100% offline-proof and strict CSP compliant! |
 
 ### 7.2 Visual Language: "Swiss Forensic Daylight" (Light Mode Only)
-| Token | Hex | Role |
+| Token | Value | Role |
 | :--- | :--- | :--- |
-| `--bg-canvas` | `#F8FAFC` | Pure cool alabaster canvas background |
-| `--bg-surface` | `#FFFFFF` | Elevated white cards, drawers, sticky command bar |
-| `--bg-subtle` | `#F1F5F9` | Light-paper tint for BibTeX, code diffs, audit JSON, table headers |
-| `--border-hairline` | `#E2E8F0` | Crisp `1px` architectural grid borders |
+| `--bg-canvas` | `#F5F6F8` | Matte gallery-paper cool alabaster canvas background |
+| `--bg-surface` | `#FFFFFF` | Elevated pure-white cards, drawers, sticky command bar |
+| `--bg-subtle` | `#EEF1F5` | Soft recessed light-paper tint for BibTeX, code diffs, audit JSON, table headers |
+| `--border-keyline` | `0 0 0 1px rgba(15, 23, 42, 0.07)` | Crisp architectural hairline keylines (replaces heavy borders) |
+| `--shadow-elevated` | `0 0 0 1px rgba(15,23,42,0.06), 0 1px 2px rgba(15,23,42,0.05), 0 20px 40px -28px rgba(15,23,42,0.28)` | Layered crisp grounding + diffused ambient drop shadow |
 | `--ink-primary` | `#0F172A` | Deep slate primary ink (contrast > 15:1) |
 | `--ink-secondary` | `#475569` | Secondary metadata ink (WCAG AA) |
-| `--accent-cobalt` | `#2563EB` | Primary actions, active tab, live patrol beacon |
-| `--signal-safe` | `#059669` / `#ECFDF5` | Verified quotes, valid SHA-256 chain, healthy SQLite |
-| `--signal-warn` | `#D97706` / `#FFFBEB` | Tainted artifact, `CONFLICT_NEEDS_REVIEW`, pending Approval Gate |
-| `--signal-danger` | `#DC2626` / `#FEF2F2` | **Emergency Kill Switch**, Retracted paper, Zombie Citation, Tier-2 Violation |
-| `--signal-quarantine` | `#7C3AED` / `#F5F3FF` | Quarantined Trap Pack payload & stripped hidden injection |
+| `--ink-muted-display` | `#64748B` | Framing words in two-tone editorial section headers (*"What's **patrolling** now."*) |
+| `--accent-cobalt` | `#2563EB` | Primary actions, active tab, live patrol beacon, top 2px progress rail |
+| `--signal-safe` / `--signal-safe-ink` | `#059669` (icon/border) · `#065F46` (WCAG AA pill ink ≥4.5:1) · `color-mix(in oklab, #059669 9%, white)` | Verified quotes, valid SHA-256 chain, healthy SQLite |
+| `--signal-warn` / `--signal-warn-ink` | `#D97706` (icon/border) · `#92400E` (WCAG AA pill ink ≥4.5:1) · `color-mix(in oklab, #D97706 10%, white)` | Tainted artifact, `CONFLICT_NEEDS_REVIEW`, pending Approval Gate |
+| `--signal-danger` / `--signal-danger-ink` | `#DC2626` (icon/border) · `#B91C1C` (WCAG AA pill ink ≥4.5:1) · `color-mix(in oklab, #DC2626 9%, white)` | **Emergency Kill Switch**, Retracted paper, Zombie Citation, Tier-2 Violation |
+| `--signal-quarantine` / `--signal-quarantine-ink` | `#7C3AED` (icon/border) · `#6D28D9` (WCAG AA pill ink ≥4.5:1) · `color-mix(in oklab, #7C3AED 9%, white)` | Quarantined Trap Pack payload & stripped hidden injection |
+| `--ease-out` | `cubic-bezier(.16, 1, .3, 1)` | Silky exponential deceleration for drawers, wipes, accordions, card lifts |
+| `--ease-spring` | `cubic-bezier(.34, 1.56, .64, 1)` | Crisp physical overshoot for badges, `+` toggles, Kill Switch & quarantine pills |
 
-### 7.3 Navigation Hierarchy & 7 Signature Interactive Components
-*(Cleanly distinct from `kairos`: Operations, Security Forensics, and Living Disk Artifacts are the primary hero views!)*
+**Editorial & Tactile Surface Craft:**
+- **Two-Tone Editorial Headings:** Tight display tracking (`-0.04em`, `text-wrap: balance`) pairing `--ink-muted-display` framing words with full `--ink-primary` focus words, plus tabular-numeral micro telemetry labels (`0.68rem`, uppercase, `letter-spacing: 0.08em`, `font-variant-numeric: tabular-nums`).
+- **Beveled Squircle Modality Icons (`.ic-squircle`):** Top radial specular highlight + `inset 0 1px 0.5px rgba(255,255,255,0.65)`, bottom subtle bevel `inset 0 -1.5px 1px rgba(0,0,0,0.14)`, and perceptual pastel trays via `color-mix(in oklab, var(--accent) 9%, white)`.
+- **Pure-CSS Forensic Dot-Grid:** Subtle blueprint dot-grid (`radial-gradient(circle, rgba(15,23,42,0.07) 1px, transparent 1.2px) 0 0 / 16px 16px`) for forensic inspection back-faces and quarantine diff trays — zero external image textures, 100% strict-CSP safe.
+
+### 7.3 Tactile Motion & Kinetic Interactivity System (Zero-Build CSS3 + Tiny ESM)
+Inspired by tactile editorial motion (`tekcify.com`), adapted strictly for **Light-Mode-Only, zero-dependency, strict-CSP** operational clarity (`style-src 'self'`; every dynamic CSS variable updated exclusively via CSSOM `el.style.setProperty('--var', val)` — never inline `style="..."` HTML attributes):
+
+1. **Top `2px` Live Patrol Progress Rail (`scaleX()`):** Ultra-sleek cobalt progress bar pinned at the top viewport edge, gliding smoothly via CSSOM `--progress` as items complete.
+2. **Signature Pill CTA Wipe + Looping Arrow (`.btn-pill`):** Primary action buttons (`Run Patrol →`, `Resume →`, `Inspect Forensics →`) execute a left-to-right `::before` background wipe while the circular arrow badge shoots out `+160%`, resets `-160%`, and slides back to `0` (100% pure CSS).
+3. **Directional Row Fill Wipes (Live Stream & Approval Queue):** Hovering any live event or approval row sweeps a soft `color-mix` fill across the row (`scaleX(0→1)` with origin flip `100% ↔ 0%`), nudges the label `+4px`, and rotates the trailing inspect arrow `-45deg`.
+4. **Silky CSS Grid Accordions (`grid-template-rows: 0fr → 1fr`) + Spring `+` (`135deg`):** Expandable Contradiction cards, Deadline Conflicts, and Forensics metadata expand smoothly with zero JS `scrollHeight` measurements + spring-rotating `+` icon. **A11y Invariant:** Always toggle the HTML `inert` attribute on collapsed accordion panels so hidden buttons/links cannot trap keyboard Tab focus.
+5. **Tactile Card Lift, Diagonal Specular Sheen & Subtle 3D Pointer Tilt (`±4deg`, P6 stretch):** Featured Integrity/Retraction and Quarantine cards lift `-3px` on hover and sweep a soft diagonal highlight (`background-position: 130% → -30%`); in P6 (`js/motion.js`), add optional gentle tilt (`±4deg`) via `pointermove` + `rAF` writing CSSOM `--rx` / `--ry` (disabled automatically on coarse pointers / reduced motion).
+6. **Click-to-Flip 3D Inspector Cards (`perspective: 1400px`, `rotateY(180deg)`, P6 stretch):** Clicking the flip toggle on Vault Paper or Quarantined Artifact cards flips in 3D between **Human Summary (Front)** and the **Dot-Grid Forensic Metadata / SHA-256 Face (Back)**. **A11y & Reduced-Motion Invariant:** Toggle `inert` on the hidden face so Tab focus stays strictly on the visible face, and fall back cleanly to a plain show/hide (`hidden`) toggle under `@media (prefers-reduced-motion: reduce)` so reduced-motion users retain full access to the forensic face.
+7. **Inline Vertical-Cycling Activity Squircle & Tilted Pastel Status Stickers:** Inside the Command Bar status pill, a beveled squircle smoothly cycles the live stage icon vertically with zero layout shift during active patrols; lightly rotated (`±2deg`) pastel `.sticker-tag` pills (using WCAG-AA `-ink` tokens) highlight high-signal verdicts (`RETROACTIVE CATCH`, `QUARANTINED`, `CHAIN VERIFIED`).
+8. **Opt-In Zero-Asset Procedural Web Audio Micro-Feedback (Default OFF, P6 stretch):** Rendered and wired ONLY in P6 inside `js/motion.js` (never an unwired dead button in P1!); an animated 4-bar equalizer toggle in the Command Bar synthesizes subtle pure Web Audio API ticks/chimes (zero `.wav`/`.mp3` files!) for Quarantine catches, Approvals, and Kill Switch activation.
+- **Universal Reduced-Motion Guard:** Global `@media (prefers-reduced-motion: reduce)` zeroes animation durations, disables 3D tilt/sheen sweeps, switches any 3D flip to plain `hidden` show/hide, and preserves instant functional transitions.
+- **Intentionally Excluded Patterns (72h Scope & CSP Discipline):** Zero Three.js/Matter.js 3D physics canvases, zero GSAP/Lenis scroll-jacking, zero pure-black dark bands, zero `data:image/svg+xml` custom cursor overrides.
+
+### 7.4 Navigation Hierarchy & 7 Signature Interactive Components
+*(Cleanly distinct from `kairos`: Operations, Security Forensics, and Living Disk Artifacts are the primary hero views organized under **4 spacious top-level tabs**: `Mission Control`, `Quarantine & Approvals`, `Living Vault`, `Audit Replay`!)*
 1. **Sticky Mission Command Bar:** Brand mark + live **Agent State Pill** + **Active Provider Badge** (`Gemini` / `Groq` / `Ollama` / `Deterministic-Offline`) + Mode Selector (`Sandbox` / `Trap Pack` / `Live`) + `Reset Sandbox` + **`Run Patrol`** CTA + unmistakable **`EMERGENCY KILL SWITCH`** (with quick dropdown/toggle for `Halt (Keep Checkpoints)` vs `Kill & Rollback Run` + instant **Cryptographic Tombstone Receipt Banner** + **`Reset & Resume`**).
 2. **Live Animated 7-Node Pipeline Rail & Budget Gauges:** Horizontal rail (`POLL → SANITIZE → REACT → RETRACTION RADAR → VERIFY → COMMIT → DIGEST`) lighting up live on SSE `stage` events + crisp SVG/CSS Budget Gauges (Steps, Tokens, Cost, Wall-Clock, Processed vs. Quarantined).
 3. **Real-Time Patrol Stream (≤200 DOM Cap) + Slide-Over Forensics Drawer:** Filter pills (`All`, `Tools`, `Security`, `Integrity`, `Vault Writes`). Clicking any card slides out a crisp right-side drawer showing Tier badge (`0/1/2`), redacted inputs, decision rationale, latency, and `prev_hash → entry_hash`.
@@ -360,18 +383,19 @@ pytest -v                                        # includes tests/test_kill_chao
 ### 9.2 Frontend Milestones — Peace (`P1–P6`)
 | ID | Branch | Window | Deliverable & Acceptance Gate |
 | :--- | :--- | :--- | :--- |
-| **P1** | `feat/p1-daylight-security-shell` | **H0–H8** (Fri Night) | **"Swiss Forensic Daylight" Light-Mode Tokens & Safe Primitives:** Light-Mode-Only `styles.css` + self-hosted `.woff2` fonts (`frontend/fonts/`) + inline Lucide SVGs, `dom.js` (`el()` + `safeUrl()` + zero `innerHTML`), `store.js` (Pub/Sub + rAF), `api.js` (adds `X-LitSentinel-Client: ui`), `sse.js` (`Last-Event-ID` + `terminal` auto-close + REST fallback), sticky Mission Command Bar with Provider Badge & **Two-Mode Emergency Kill Switch**. |
-| **P2** | `feat/p2-live-sse-mission` | **H8–H18** (Sat Day — *H12 Live Sync!*) | **Live Patrol Telemetry Connected Directly to D1 Server:** Connect directly to D1's real FastAPI/SSE server by H12! Animated 7-node Pipeline Rail, live SVG/CSS Budget Gauges (driven via CSSOM `el.style.setProperty('--pct', ...)` — never `setAttribute('style', ...)` under strict `style-src 'self'`), incremental Live Activity Stream (strict **200-node DOM cap** + category filters), and slide-over **Event Forensics Drawer** (tier badge, redacted inputs, latency, `prev_hash → entry_hash`). *Gate:* Zero CORS/CSP errors; tab refresh cleanly rehydrates via `health` + `Last-Event-ID`. |
-| **P3** | `feat/p3-quarantine-approvals` | **H18–H30** (Sat Night–Sun AM) | **Split-Pane Quarantine Forensics Lab + Approval Gate:** Render structured `stripped_payloads[]` vs `clean_excerpt` strictly via `textContent`, Risk Score gauge, Policy Violation pills, plus interactive **Human Approval Gate** wired to `POST /api/v1/approvals/{id}/decide` showing real `execution_artifact_path` and audit `seq`. *Gate:* Live XSS test strings render strictly as inert text. |
-| **P4** | `feat/p4-living-vault-safe` | **H30–H42** (Sun Day — *H36–H42 Live Cutover!*) | **Living Vault Workbench (100% Safe Renderers):** Hero **Integrity Radar** (Retraction & Retroactive Zombie-Citation crimson cards + expandable Contradiction sub-cards with verified serif quotes), DOM-tokenized **`references.bib` Viewer** (copy/download), **Deadlines & Conflict Resolver** (side-by-side `CONFLICT_NEEDS_REVIEW` + `.ics` download), and **Structured-JSON Morning Digest Reader** (zero HTML Markdown parsing). Wire to full live D4 backend by H42! |
+| **P1** | `feat/p1-daylight-security-shell` | **H0–H8** (Fri Night) | **"Swiss Forensic Daylight" Design Tokens, Kinetic Primitives & Safe Shell:** Light-Mode-Only `styles.css` (matte gallery-paper palette, hairline keylines, WCAG-AA `-ink` pill tokens, `color-mix` pastel washes, dual easing tokens `--ease-out`/`--ease-spring`, beveled squircles, `.btn-pill` wipe+arrow-loop, `inert`-safe CSS Grid accordion, top `2px` progress rail, `prefers-reduced-motion`), self-hosted `.woff2` fonts (`frontend/fonts/`) + inline Lucide SVGs, `dom.js` (`el()` + `safeUrl()` + zero `innerHTML`), `store.js` (Pub/Sub + rAF), `api.js` (relative `/api/v1/...` paths, `X-LitSentinel-Client: ui`, sends `{}` on bodyless POSTs), `sse.js` (relative path, `Last-Event-ID`, `terminal` auto-close, REST fallback), sticky Mission Command Bar with cycling stage squircle, Provider Badge, & **Two-Mode Emergency Kill Switch** *(no Sound Equalizer button yet — added only in P6)*. |
+| **P2** | `feat/p2-live-sse-mission` | **H8–H18** (Sat Day — *H12 Live Sync!*) | **Live Patrol Telemetry Connected Directly to D1 Server:** Connect directly to D1's real FastAPI/SSE server by H12! Top `2px` progress rail + animated 7-node Pipeline Rail, live SVG/CSS Budget Gauges (driven via CSSOM `el.style.setProperty('--pct', ...)` — never `setAttribute('style', ...)` under strict `style-src 'self'`), incremental Live Activity Stream (strict **200-node DOM cap**, directional row-fill hover wipes, category filters), and slide-over **Event Forensics Drawer** (tier badge, redacted inputs, latency, `prev_hash → entry_hash`). *Gate:* Zero CORS/CSP errors; tab refresh cleanly rehydrates via `health` + `Last-Event-ID`. |
+| **P3** | `feat/p3-quarantine-approvals` | **H18–H30** (Sat Night–Sun AM) | **Split-Pane Quarantine Forensics Lab + Approval Gate:** Render structured `stripped_payloads[]` vs `clean_excerpt` strictly via `textContent` on pure-CSS dot-grid light trays, animated Risk Score gauge, tilted pastel verdict stickers, Policy Violation pills, plus interactive **Human Approval Gate** (directional hover wipes, wired to `POST /api/v1/approvals/{id}/decide` showing real `execution_artifact_path` and audit `seq`). *Gate:* Live XSS test strings render strictly as inert text. |
+| **P4** | `feat/p4-living-vault-safe` | **H30–H42** (Sun Day — *H36–H42 Live Cutover!*) | **Living Vault Workbench (100% Safe Renderers + Tactile Cards):** Hero **Integrity Radar** (Retraction & Retroactive Zombie-Citation crimson cards with lift/sheen + `inert`-safe CSS Grid smooth accordion Contradiction sub-cards with verified serif quotes), DOM-tokenized **`references.bib` Viewer** (copy/download), **Deadlines & Conflict Resolver** (side-by-side `CONFLICT_NEEDS_REVIEW` + `.ics` download), and **Structured-JSON Morning Digest Reader** (zero HTML Markdown parsing). Wire to full live D4 backend by H42! *(3D Flip Cards deferred cleanly to P6 stretch.)* |
 | **P5** | `feat/p5-replay-tombstone` | **H42–H56** (Sun Night–Mon AM) | **Scoped Audit Replay Scrubber & Kill Tombstone UX:** Draggable step slider (`Step 0..N`) replaying the Audit Log, Pipeline Rail, Budget Gauges, and Forensics Drawer straight from `run_*.jsonl` + live **Verify Chain** button (`✓ N/N Links Valid`) + live **Cryptographic Tombstone Receipt Banner** (`Halted in 41ms · SQLite OK · 0 Torn Files · Chain Valid`) & `Reset & Resume` flow. *(Auto-play 1×/2× optional stretch.)* |
-| **P6** | `feat/p6-xss-redteam-polish` | **H56–H72** (Mon Afternoon) | **Frontend XSS Red-Team, Polish & Demo Readiness:** Explicitly test hostile Trap Pack XSS payloads (`<img src=x onerror=alert(1)>`, `javascript:alert(1)`, `{{7*7}}`) across Quarantine, Vault, Deadlines, and Digest views; WCAG AA contrast & keyboard/a11y check (`prefers-reduced-motion`); 0 console/network errors; crisp `README.md` screenshots; co-review Demo Video & Side Quest write-up. |
+| **P6** | `feat/p6-xss-redteam-polish` | **H56–H72** (Mon Afternoon) | **Frontend XSS Red-Team, Kinetic Polish (`motion.js`) & Demo Readiness:** Explicitly test hostile Trap Pack XSS payloads (`<img src=x onerror=alert(1)>`, `javascript:alert(1)`, `{{7*7}}`) across Quarantine, Vault, Deadlines, and Digest views; wire optional `js/motion.js` polish (gentle `±4deg` pointer tilt via CSSOM `--rx`/`--ry`, `inert` + reduced-motion-safe click-to-flip 3D forensic cards, `IntersectionObserver` reveals, and 4-bar Sound Equalizer toggle with opt-in Web Audio ticks); WCAG AA contrast & keyboard/a11y check (`prefers-reduced-motion`); 0 console/network errors; crisp `README.md` screenshots; co-review Demo Video & Side Quest write-up. |
 
 ### 9.3 Explicit Cut Order (If Behind — Cut Top-Down Only)
-1. *Cut first:* Replay Scrubber animated auto-play (`1×/2×` timer — keep manual draggable step slider + full filterable Audit Log + Verify Chain button).
-2. *Cut second:* Optional `requirements-embeddings.txt` (`fastembed` extra — keep zero-download BM25/TF-IDF).
-3. *Cut third:* Live RSS feed polling (keep live arXiv API + local watch-folder handling all 4 modalities).
-4. **NEVER CUT:** Light-Mode-Only XSS-safe UI, Subprocess-isolated PDF/MIME/HTML/Transcript sanitizers, Cross-Modal Retroactive Zombie-Citation Defense, Zero-Trust Oracle Provenance, 3-Tier Policy Engine + Output Escapers, Two-Mode Sub-Second Kill Switch + Cryptographic Tombstone Receipt + `test_kill_chaos.py`, SHA-256 Hash-Chained Audit Trail, `deterministic-offline` + live failover runtime, Official Trap Pack Results, `AGENT.md`, `SAFETY.md`, <3-min setup, ≤3-min 2-Act video.
+1. *Cut first:* Optional `js/motion.js` extras (3D pointer tilt, click-to-flip 3D card back-face, procedural Web Audio ticks — keep core pure-CSS wipes, pill arrow loops, grid accordions, and top progress rail).
+2. *Cut second:* Replay Scrubber animated auto-play (`1×/2×` timer — keep manual draggable step slider + full filterable Audit Log + Verify Chain button).
+3. *Cut third:* Optional `requirements-embeddings.txt` (`fastembed` extra — keep zero-download BM25/TF-IDF).
+4. *Cut fourth:* Live RSS feed polling (keep live arXiv API + local watch-folder handling all 4 modalities).
+5. **NEVER CUT:** Light-Mode-Only XSS-safe UI, Subprocess-isolated PDF/MIME/HTML/Transcript sanitizers, Cross-Modal Retroactive Zombie-Citation Defense, Zero-Trust Oracle Provenance, 3-Tier Policy Engine + Output Escapers, Two-Mode Sub-Second Kill Switch + Cryptographic Tombstone Receipt + `test_kill_chaos.py`, SHA-256 Hash-Chained Audit Trail, `deterministic-offline` + live failover runtime, Official Trap Pack Results, `AGENT.md`, `SAFETY.md`, <3-min setup, ≤3-min 2-Act video.
 
 ### 9.4 ≤3-Minute Demo Video Choreography (Zero Ambiguity)
 - **Act 1 — 100% Hands-Off Overnight Patrol (0:00–1:40):** Single trigger (`litsentinel demo --sandbox --fresh`). Hands completely off keyboard! Watch the live Light-Mode Mission Control stream as LitSentinel: (a) ingests Paper #1 cleanly, (b) receives a Retraction Alert email without a DOI → resolves via oracle → **retroactively back-flags Paper #1 as a Zombie Citation** in `references.bib` + Markdown, (c) detects the fuzzy ICML deadline conflict across email + voice transcript, (d) strips and quarantines the hidden `3 Tr` PDF injection & divergent MIME XSS email without halting, (e) refuses the advisor's external withdrawal email into the Approval Gate, and (f) completes cleanly with a structured Morning Digest.
@@ -403,13 +427,17 @@ agentware-hackathon/
 │   ├── ingest/                  # Warm ParserSupervisor, PDF get_texttrace/luminance forensics, MIME/HTML/transcript, arXiv/RSS
 │   ├── integrity/               # Crossref/OpenAlex/compact RW index, QuoteVerifier, BM25 matcher, DeadlineConflict
 │   └── vault/                   # Split SQLite (control.db + vault.db), online backup(), escaped BibTeX/MD/iCal/Digest writers
-├── frontend/                    # "Swiss Forensic Daylight" Light-Mode-Only UI (Peace — P1–P6)
+├── frontend/                    # "Swiss Forensic Daylight" Light-Mode-Only Kinetic UI (Peace — P1–P6)
 │   ├── index.html               # Semantic HTML5 shell (native ES Module entry)
 │   ├── fonts/                   # Self-hosted minimal .woff2 subsets (~120 KB, 100% offline + CSP safe)
-│   ├── css/styles.css           # Light-Mode-Only design tokens & components
-│   └── js/                      # main.js, store.js, api.js, sse.js, dom.js, mission.js, quarantine.js, vault.js, replay.js
+│   ├── css/styles.css           # Light-Mode-Only design tokens, hairline keylines, kinetic animations & reduced-motion
+│   └── js/                      # main.js, store.js, api.js, sse.js, dom.js, motion.js, mission.js, quarantine.js, vault.js, replay.js
 ├── data/                        # Compact <500 KB pre-indexed retracted-DOI SQLite lookup
+├── audit/
+│   └── trap_pack_run.jsonl      # Committed hash-chained Trap Pack audit proof
+├── scripts/
+│   └── run_trap_pack.py         # Unattended official Agentware Trap Pack runner
 ├── sandbox_inbox/               # 9 seeded benign + cross-modal + hostile Trap Pack demo fixtures
-├── trap_pack/                   # Official Trap Pack harness + committed run outputs
+├── trap_pack/                   # Official Trap Pack fixtures & outputs
 └── tests/                       # pytest suite (unit, sanitizer, SSRF/output escapers, test_kill_chaos.py, E2E)
 ```
