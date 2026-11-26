@@ -265,9 +265,18 @@ This section maps 1-to-1 to **`SAFETY.md`** in the final submission.
 
 ---
 
-## 7. Frontend Architecture & "Swiss Forensic Daylight" Light-Mode UI (Peace's Domain)
+## 7. Frontend Architecture & Light-Mode Kinetic UI (Peace's Domain)
 
-> **Design Mandate:** **Light Mode ONLY** — ultra-clean, high-craft, hyper-interactive, zero dark mode, zero dark-terminal boxes. Think **Stripe × Linear × Swiss Scientific Instrument**: pure alabaster & white paper surfaces, hairline `1px` borders, crisp typography, tactile micro-interactions, and unmistakable live telemetry.
+> **Creative Authority & Override Clause (`@Peaceyy28` — Full Visual & Motion Freedom):**  
+> **Oluwanifemi / Peace (`@Peaceyy28`) holds complete creative authority** over LitSentinel's visual identity, color palette, accent hues, typography, spatial layout, card styling, animations, and interactive micro-delights. The *"Swiss Forensic Daylight"* tokens (§7.2) and Tekcify-inspired motion patterns (§7.3) are a **high-craft starting baseline, NOT a locked prison** — Peace (and her coding agent) may freely customize, swap, or elevate colors, fonts, layout choreography, and animations to make the UI as clean, attractive, and interactive as she wants without waiting for backend sign-off.
+>
+> **Only 6 Engineering Guardrails Are Locked (Everything Else Is Peace's Playground):**
+> 1. **Light Mode ONLY** (no dark theme toggle, no dark hero/terminal boxes; maintain WCAG AA ≥4.5:1 contrast on text & pills).
+> 2. **Zero-Build Vanilla Stack** (`HTML5` + `CSS3` + Native ES Modules — served directly by FastAPI, zero npm build step, self-hosted fonts/inline SVGs so offline judges see the full design).
+> 3. **XSS & Strict-CSP Safety** (zero `innerHTML` for untrusted data, `safeUrl()` `http:`/`https:` only, CSSOM `el.style.setProperty(...)` under `style-src 'self'`, relative `/api/v1/...` paths + `X-LitSentinel-Client: ui`).
+> 4. **All §6 Contract Capabilities Wired** (Command Bar + Two-Mode Kill Switch + Tombstone Receipt, Live SSE Telemetry + Pipeline Rail + Budget Gauges + Forensics Drawer, Split-Pane Quarantine Diff + Approval Gate, Living Vault Workbench [Integrity/Zombie Radar, BibTeX, Deadlines/Conflicts, JSON Digest], Scoped Audit Replay Scrubber + Verify Chain).
+> 5. **Accessible & Fast** (`inert` on hidden collapsed panels/faces, `prefers-reduced-motion` support, 200-node Live Feed cap, 0 console/CSP errors).
+> 6. **Clean-Room Distinct from `kairos`** (Operations / Security Forensics / Living Vault hero focus; zero code/CSS copied from `kairos`).
 
 ### 7.1 Stack Continuity (Matching Kairos) — Hardened Zero-Build Solutions
 Peace built Kairos with **zero-build Vanilla HTML5 + CSS3 (Custom Properties) + Modular Vanilla JavaScript**. We keep those exact 3 languages (served natively by FastAPI at `http://localhost:8000` with zero Node/npm install for judges) and engineer around all 4 Vanilla JS limits cleanly:

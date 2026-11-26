@@ -6,8 +6,16 @@
 
 ---
 
-## Creative Direction, Kinetic Motion & Security Rules (Non-Negotiable)
-1. **LIGHT MODE ONLY ("Swiss Forensic Daylight"):**
+## 0. Creative Authority & Override Clause (`@Peaceyy28` — Your Playground!)
+
+**You (`@Peaceyy28`) hold full creative authority** over LitSentinel's visual design, color palette, typography, layout rhythm, animations, and interactive polish:
+- **Customize Freely:** Treat the *"Swiss Forensic Daylight"* colors (§7.2) and Tekcify-inspired kinetic patterns (§7.3) as a **strong starting baseline, NOT strict rules**. You can swap accent colors, invent richer light-mode color stories, tweak typography/shapes/spacing, or design even cooler CSS3/ESM animations and micro-interactions — **no backend PR sign-off needed** for visual/UX changes!
+- **Only 6 Guardrails Stay Locked:** (1) **Light Mode ONLY** (no dark theme / dark terminal boxes; WCAG AA ≥4.5:1 text contrast), (2) **Zero-build `HTML5`/`CSS3`/Native ES Modules** (self-hosted fonts + inline SVGs for offline judges), (3) **Zero `innerHTML` + `safeUrl()` + CSSOM `setProperty()` + relative `/api/v1/...` + `X-LitSentinel-Client: ui`**, (4) **All §6 REST/SSE capabilities wired cleanly** (log contract additions in `docs/requests.md`), (5) **`inert` on hidden accordions/faces + `prefers-reduced-motion` + 200-node stream cap**, and (6) **100% clean-room distinct from `kairos`**.
+
+---
+
+## Creative Direction Baseline, Kinetic Motion & Security Rules
+1. **LIGHT MODE ONLY (Suggested Baseline: "Swiss Forensic Daylight" — Customize Colors/Vibe Freely!):**
    - Matte gallery-paper alabaster canvas (`#F5F6F8`), elevated pure-white cards (`#FFFFFF`), recessed light-paper code/diff surfaces (`#EEF1F5`), architectural hairline keylines (`0 0 0 1px rgba(15,23,42,0.07)`), perceptual pastel washes via `color-mix(in oklab, var(--accent) 9%, white)`, pure-CSS light dot-grid (`radial-gradient`) for forensic trays, beveled squircle modality icons, and two-tone editorial section headers.
    - **No dark mode toggle, no dark hero sections, no dark terminal boxes** — even BibTeX, Quarantine diffs, and JSON audit blocks live on crisp light paper!
    - **4 Spacious Top-Level Tabs:** `Mission Control`, `Quarantine & Approvals`, `Living Vault`, `Audit Replay` (distinct from Kairos — Operations, Security Forensics, and Living Disk Artifacts lead).

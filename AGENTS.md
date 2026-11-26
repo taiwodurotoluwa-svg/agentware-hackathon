@@ -28,6 +28,7 @@ You are an autonomous coding agent working on **LitSentinel**, an overnight auto
 | **Shared (Both)** | Docs & Contracts | Both | `/SPEC.md`, `/AGENTS.md`, `/README.md`, `/AGENT.md`, `/SAFETY.md`, `/TRAP_PACK_RESULTS.md`, `/docs/requests.md` |
 
 - If you need a change outside your owned path, **do not edit it**—log a row in `docs/requests.md` and notify your human.
+- **Peace's Creative Authority (`@Peaceyy28` Override Clause):** Peace has full creative autonomy over `/frontend/**` colors, typography, layout, animations, and interactive micro-delights (without DuroT sign-off) as long as the 6 engineering/security guardrails in `SPEC.md` §7 & `docs/peace.md` §0 hold.
 - Never alter `git config`; commit as the configured human.
 
 ---
@@ -40,9 +41,9 @@ You are an autonomous coding agent working on **LitSentinel**, an overnight auto
 4. **Non-Blocking Event Loop & Warm `ParserSupervisor` (`R-02`):** Never run `PyMuPDF` or heavy parsing inline on FastAPI's `asyncio` loop. Use one warm single-worker `ParserSupervisor` with temp JSON + `Pipe` (never `multiprocessing.Queue` for large payloads) and `.terminate()` + `.kill()`. Guard CLI entrypoints with `if __name__ == "__main__":`.
 5. **Cross-Platform Kill Switch (NO `SIGUSR1`):** Wire `SIGINT`/`SIGTERM`, `.KILL_SWITCH` file sentinel, CLI `litsentinel kill`, and `POST /api/v1/kill`. Every kill seals a Cryptographic Tombstone Receipt behind a single audit `asyncio.Lock`.
 6. **Zero-Trust Oracle Provenance (`F-04`):** Only deterministic Tier-0 oracles (Crossref, OpenAlex, bundled Retraction Watch index) may set `papers.retraction_status`. LLM text extracted from untrusted files can NEVER mutate retraction status.
-7. **TLS-Safe SSRF (`R-03`) & Output Escapers (`F-03`):** Use `SSRFGuardedBackend(httpcore.AsyncNetworkBackend)` so TLS SNI/cert verification stays intact. Escape all BibTeX/LaTeX, Markdown/YAML, RFC 5545 `.ics`, and Windows-safe citekeys (`^[a-z0-9_]{3,64}$`).
+7. **TLS-Safe SSRF (`R-03`) & Output Escapers (`F-03`):** Mount `SSRFGuardedBackend(httpcore.AsyncNetworkBackend)` via a ~15-line `httpx.AsyncBaseTransport` wrapper around `httpcore.AsyncConnectionPool` so TLS SNI/cert verification stays intact. Escape all BibTeX/LaTeX, Markdown/YAML, RFC 5545 `.ics`, and Windows-safe citekeys (`^[a-z0-9_]{3,64}$`).
 8. **Unified Async LLM Client (`R-05`):** Use ONE ~80-line async `httpx` OpenAI-compatible Chat Completions client for Gemini, Groq, and Ollama (no 3 separate vendor SDKs) + dynamic `deterministic-offline` engine.
-9. **Light-Mode-Only & Zero-`innerHTML` Frontend (`F-05`, §7):** Peace's UI is **Light Mode ONLY** ("Swiss Forensic Daylight") in zero-build Vanilla HTML5 + CSS3 + Native ES Modules. **Zero `innerHTML`** for dynamic/untrusted data; all links pass `safeUrl()` (`http:`/`https:` only); dynamic gauge widths use CSSOM `el.style.setProperty('--pct', ...)` (never `setAttribute('style', ...)`); self-hosted `.woff2` fonts in `frontend/fonts/` to obey strict CSP (`default-src 'self'`).
+9. **Light-Mode-Only & Zero-`innerHTML` Frontend (`F-05`, §7):** Peace's UI is **Light Mode ONLY** in zero-build Vanilla HTML5 + CSS3 + Native ES Modules, with **full creative freedom** over colors, typography, layout, and animations (`@Peaceyy28` Override Clause). Locked safety invariants: **zero `innerHTML`** for dynamic/untrusted data; all links pass `safeUrl()` (`http:`/`https:` only); dynamic styles use CSSOM `el.style.setProperty('--var', ...)` (never `setAttribute('style', ...)`); relative `/api/v1/...` paths + `X-LitSentinel-Client: ui`; self-hosted `.woff2` fonts in `frontend/fonts/` to obey strict CSP (`default-src 'self'`).
 10. **Contract Is Law (`SPEC.md` §6):** Never silently rename routes, SQLite columns, or SSE event types on one side. Propose changes in `docs/requests.md` first.
 
 ---
