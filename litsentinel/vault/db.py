@@ -751,26 +751,64 @@ class VaultStore:
                 ).fetchall()
             ]
 
-            blast_rows = conn.execute(
+            blast_by_doi: dict[str, dict[str, Any]] = {}
+
+            def _blast_slot(key_doi: str, title: str) -> dict[str, Any]:
+                slot = blast_by_doi.get(key_doi)
+                if slot is None:
+                    slot = {
+                        "retracted_doi": key_doi,
+                        "retracted_title": title or "Retracted Work",
+                        "citekeys": set(),
+                        "claim_ids": set(),
+                    }
+                    blast_by_doi[key_doi] = slot
+                elif title and (slot["retracted_title"] == "Retracted Work" or title < slot["retracted_title"]):
+                    slot["retracted_title"] = title
+                return slot
+
+            alert_blast_rows = conn.execute(
                 """
-                SELECT a.cited_doi, a.cited_title,
-                       GROUP_CONCAT(DISTINCT p.citekey) AS citekeys,
-                       COUNT(DISTINCT c.claim_id) AS claims_count
+                SELECT LOWER(TRIM(a.cited_doi)) AS cited_doi, a.cited_title, p.citekey, c.claim_id
                 FROM cited_retraction_alerts a
                 JOIN papers p ON p.paper_id = a.paper_id
                 LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
-                GROUP BY a.cited_doi, a.cited_title
-                ORDER BY a.cited_doi ASC
+                ORDER BY cited_doi ASC, p.citekey ASC
                 """
             ).fetchall()
+            for r in alert_blast_rows:
+                slot = _blast_slot(str(r["cited_doi"]), str(r["cited_title"] or ""))
+                if r["citekey"]:
+                    slot["citekeys"].add(str(r["citekey"]))
+                if r["claim_id"]:
+                    slot["claim_ids"].add(str(r["claim_id"]))
+
+            direct_blast_rows = conn.execute(
+                """
+                SELECT p.paper_id, p.doi, p.citekey, p.title, c.claim_id
+                FROM papers p
+                LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
+                WHERE p.retraction_status = 'RETRACTED'
+                ORDER BY p.paper_id ASC
+                """
+            ).fetchall()
+            for r in direct_blast_rows:
+                raw_doi = (str(r["doi"] or "")).strip().lower()
+                key_doi = raw_doi if raw_doi else f"paper:{r['paper_id']}"
+                slot = _blast_slot(key_doi, str(r["title"] or ""))
+                if r["citekey"]:
+                    slot["citekeys"].add(str(r["citekey"]))
+                if r["claim_id"]:
+                    slot["claim_ids"].add(str(r["claim_id"]))
+
             blast_radius = [
                 {
-                    "retracted_doi": r["cited_doi"],
-                    "retracted_title": r["cited_title"],
-                    "affected_papers": sorted(k for k in (r["citekeys"] or "").split(",") if k),
-                    "affected_claims_count": int(r["claims_count"] or 0),
+                    "retracted_doi": entry["retracted_doi"],
+                    "retracted_title": entry["retracted_title"],
+                    "affected_papers": sorted(entry["citekeys"]),
+                    "affected_claims_count": len(entry["claim_ids"]),
                 }
-                for r in blast_rows
+                for _k, entry in sorted(blast_by_doi.items(), key=lambda pair: pair[0])
             ]
 
             contradictions = [

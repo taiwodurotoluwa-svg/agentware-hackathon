@@ -36,6 +36,16 @@ KNOWN_VENUES: dict[str, str] = {
     "colt": "COLT",
 }
 
+NON_VENUE_ACRONYMS = frozenset(
+    {
+        "UTC", "GMT", "EST", "EDT", "PST", "PDT", "CST", "CDT", "MST", "MDT",
+        "CET", "CEST", "BST", "IST", "JST", "KST", "AOE", "CFP", "PDF", "URL",
+        "URI", "HTTP", "HTTPS", "AM", "PM", "TBD", "TBA", "DOI", "FAQ", "HTML",
+        "JSON", "API", "USA", "UK", "EU", "AI", "ML", "NLP", "CV", "LLM", "LLMS",
+        "RE", "FW", "FWD", "CC", "BCC", "FYI", "ASAP", "ETA", "ID", "NOTE",
+    }
+)
+
 MONTH_MAP: dict[str, int] = {
     "jan": 1, "january": 1,
     "feb": 2, "february": 2,
@@ -51,13 +61,22 @@ MONTH_MAP: dict[str, int] = {
     "dec": 12, "december": 12,
 }
 
+_NON_SENTENCE_ABBREVS = frozenset(
+    {
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+        "dr", "prof", "mr", "mrs", "ms", "st", "vs", "al", "fig", "no", "e.g", "i.e",
+    }
+)
+
 _STOPWORDS = frozenset(
     {"the", "a", "an", "for", "of", "in", "on", "to", "track", "main", "conference", "paper", "full", "deadline", "submission"}
 )
 
+_DEADLINE_TYPE_SUFFIXES = ("_submission", "_abstract", "_camera_ready", "_rebuttal", "_notification")
+
 
 def parse_date_to_iso(raw: str) -> str | None:
-    """Parse common ISO or natural English date strings ('February 4, 2027', '2027-01-28', '4 Feb 2027')."""
+    """Parse common ISO or natural English date strings ('February 4, 2027', 'Feb. 4, 2027', '2027-01-28', '4 Feb 2027')."""
     if not raw:
         return None
     s = raw.strip()
@@ -103,6 +122,38 @@ def detect_deadline_type(text: str) -> str:
     return "submission"
 
 
+def _find_known_venue(text: str) -> str | None:
+    low = (text or "").lower()
+    for key, canonical in KNOWN_VENUES.items():
+        if re.search(rf"\b{re.escape(key)}\b", low):
+            return canonical
+    return None
+
+
+def _find_explicit_venue_acronym(raw: str) -> str | None:
+    known = _find_known_venue(raw)
+    if known:
+        return known
+    for m_acr in re.finditer(r"\b([A-Z]{2,8})\b", raw or ""):
+        cand = m_acr.group(1)
+        if cand not in NON_VENUE_ACRONYMS:
+            return cand
+    return None
+
+
+def _extract_explicit_year(text: str) -> int | None:
+    m = re.search(r"\b(20\d{2})\b", text or "")
+    return int(m.group(1)) if m else None
+
+
+def _strip_dtype_suffix(slug: str) -> str:
+    low = (slug or "").lower()
+    for suffix in _DEADLINE_TYPE_SUFFIXES:
+        if low.endswith(suffix):
+            return low[: -len(suffix)]
+    return low
+
+
 def normalize_deadline_event(
     event_name: str,
     *,
@@ -114,27 +165,21 @@ def normalize_deadline_event(
     raw = (event_name or "").strip()
     low = raw.lower()
 
-    # 1. Resolve venue acronym
-    venue = ""
-    for key, canonical in KNOWN_VENUES.items():
-        if re.search(rf"\b{re.escape(key)}\b", low):
-            venue = canonical
-            break
+    # 1. Resolve venue acronym (excluding timezone/generic acronyms like UTC/GMT/CFP/PDF)
+    venue = _find_explicit_venue_acronym(raw) or ""
     if not venue:
-        m_acr = re.search(r"\b([A-Z]{2,8})\b", raw)
-        if m_acr:
-            venue = m_acr.group(1)
-        else:
-            tokens = [t for t in re.findall(r"[a-z0-9]+", low) if t not in _STOPWORDS and not t.isdigit()]
-            venue = (tokens[0].upper() if tokens else "EVENT")
+        tokens = [
+            t
+            for t in re.findall(r"[a-z0-9]+", low)
+            if t not in _STOPWORDS and not t.isdigit() and t.upper() not in NON_VENUE_ACRONYMS
+        ]
+        venue = (tokens[0].upper() if tokens else "EVENT")
 
-    # 2. Resolve year (from explicit arg, event text, or deadline_iso!)
+    # 2. Resolve year (from explicit arg, event text, or deadline_iso)
     resolved_year = year
     if resolved_year is None:
-        m_yr = re.search(r"\b(20\d{2})\b", raw)
-        if m_yr:
-            resolved_year = int(m_yr.group(1))
-        elif deadline_iso and len(deadline_iso) >= 4 and deadline_iso[:4].isdigit():
+        resolved_year = _extract_explicit_year(raw)
+        if resolved_year is None and deadline_iso and len(deadline_iso) >= 4 and deadline_iso[:4].isdigit():
             resolved_year = int(deadline_iso[:4])
 
     # 3. Resolve deadline_type
@@ -165,13 +210,39 @@ def _levenshtein_ratio(a: str, b: str) -> float:
 
 
 def event_similarity(a_name: str, a_slug: str, b_name: str, b_slug: str) -> float:
-    """Combined exact-slug + normalized token Jaccard + Levenshtein similarity in [0.0, 1.0]."""
+    """Combined exact-slug + normalized token Jaccard + suffix-stripped Levenshtein similarity in [0.0, 1.0]."""
+    # 1. Cross-venue veto: distinct KNOWN_VENUES acronyms (e.g. ICML vs ICLR) NEVER collide
+    va = _find_known_venue(a_name) or _find_known_venue(a_slug.replace("_", " "))
+    vb = _find_known_venue(b_name) or _find_known_venue(b_slug.replace("_", " "))
+    if va and vb and va != vb:
+        return 0.0
+
+    # 2. Cross-year veto: distinct explicit years in event names (e.g. NeurIPS 2027 vs NeurIPS 2028) NEVER collide
+    ya_name = _extract_explicit_year(a_name)
+    yb_name = _extract_explicit_year(b_name)
+    if ya_name is not None and yb_name is not None and ya_name != yb_name:
+        return 0.0
+
+    sa = _strip_dtype_suffix(a_slug) if a_slug else a_name.lower()
+    sb = _strip_dtype_suffix(b_slug) if b_slug else b_name.lower()
+    ya_slug = _extract_explicit_year(sa.replace("_", " "))
+    yb_slug = _extract_explicit_year(sb.replace("_", " "))
+    if ya_slug is not None and yb_slug is not None and abs(ya_slug - yb_slug) >= 2:
+        return 0.0
+
     if a_slug and b_slug and a_slug == b_slug:
         return 1.0
+
     ta = {t for t in re.findall(r"[a-z0-9]+", a_name.lower()) if t not in _STOPWORDS}
     tb = {t for t in re.findall(r"[a-z0-9]+", b_name.lower()) if t not in _STOPWORDS}
+    # When only one side names an explicit year (e.g. "ICLR 2027" vs "the ICLR deadline" due Oct 2026),
+    # don't penalize Jaccard for the omitted year token.
+    if (ya_name is None) != (yb_name is None):
+        ta = {t for t in ta if not re.fullmatch(r"20\d{2}", t)}
+        tb = {t for t in tb if not re.fullmatch(r"20\d{2}", t)}
+
     jacc = (len(ta & tb) / len(ta | tb)) if (ta and tb) else 0.0
-    lev = _levenshtein_ratio(a_slug or a_name.lower(), b_slug or b_name.lower())
+    lev = _levenshtein_ratio(sa, sb)
     return round(max(jacc, 0.5 * jacc + 0.5 * lev), 3)
 
 
@@ -188,17 +259,40 @@ def classify_deadline_anomaly(deadline_iso: str, *, reference_date: date | None 
     return "ACTIVE"
 
 
+def _split_deadline_clauses(text: str) -> list[tuple[str, str]]:
+    """Split text into (clause_text, parent_line) preserving abbreviated months ('Feb. 4, 2027') & semicolon pairs."""
+    out: list[tuple[str, str]] = []
+    for raw_line in re.split(r"\r?\n+", text):
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Walk punctuation boundaries, skipping non-sentence abbreviations like "Feb.", "Sept.", "Dr.", "e.g."
+        start = 0
+        for m in re.finditer(r"([.!?;])(?:\s+|$)", line):
+            punct = m.group(1)
+            if punct == ".":
+                prefix = line[: m.start()]
+                word_m = re.search(r"([A-Za-z]+(?:\.[A-Za-z]+)?)$", prefix)
+                if word_m and word_m.group(1).lower() in _NON_SENTENCE_ABBREVS:
+                    continue
+            seg = line[start : m.start() + (0 if punct == ";" else 1)].strip()
+            if seg:
+                out.append((seg, line))
+            start = m.end()
+        tail = line[start:].strip()
+        if tail:
+            out.append((tail, line))
+    return out
+
+
 def extract_deadlines_from_text(text: str) -> list[dict[str, Any]]:
-    """Deterministic sentence-level extractor finding conference/journal deadlines & verbatim quotes."""
+    """Deterministic clause-level extractor finding conference/journal deadlines & verbatim quotes."""
     if not text:
         return []
     found: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
 
-    # Split into line/sentence chunks preserving clean verbatim quotes
-    sentences = re.split(r"(?<=[.!?])\s+|\r?\n+", text)
-    for sent in sentences:
-        clean_sent = sent.strip()
+    for clean_sent, parent_line in _split_deadline_clauses(text):
         if len(clean_sent) < 12:
             continue
         low = clean_sent.lower()
@@ -208,18 +302,21 @@ def extract_deadlines_from_text(text: str) -> list[dict[str, Any]]:
         if not iso:
             continue
 
-        # Prefer explicit known venue or uppercase acronym in sentence, falling back to document header!
+        # Prefer explicit non-timezone venue acronym in clause -> parent line -> document header
         dtype = detect_deadline_type(clean_sent)
-        has_explicit_venue = any(
-            re.search(rf"\b{re.escape(k)}\b", low) for k in KNOWN_VENUES
-        ) or bool(re.search(r"\b[A-Z]{2,8}\b", clean_sent))
-        source_for_venue = clean_sent if has_explicit_venue else f"{text[:300]} {clean_sent}"
+        if _find_explicit_venue_acronym(clean_sent) is not None:
+            source_for_venue = clean_sent
+        elif _find_explicit_venue_acronym(parent_line) is not None:
+            source_for_venue = f"{parent_line} {clean_sent}"
+        else:
+            source_for_venue = f"{text[:300]} {clean_sent}"
+
         slug, venue, year, dtype = normalize_deadline_event(
             source_for_venue, deadline_iso=iso, deadline_type=dtype
         )
 
         url_match = re.search(r"https?://[^\s<>)\"']+", clean_sent)
-        tz_match = re.search(r"\b(AoE|UTC|GMT|EST|PST|CET)\b", clean_sent, re.IGNORECASE)
+        tz_match = re.search(r"\b(AoE|UTC|GMT|EST|EDT|PST|PDT|CET|CEST)\b", clean_sent, re.IGNORECASE)
         event_label = f"{venue} {year} {dtype.replace('_', ' ').title()}".strip() if year else f"{venue} {dtype.title()}"
 
         dedupe_key = (slug, iso)
@@ -242,6 +339,36 @@ def extract_deadlines_from_text(text: str) -> list[dict[str, Any]]:
     return found
 
 
+def _years_compatible(
+    new_name: str,
+    new_year: int | None,
+    new_iso: str,
+    row_name: str,
+    row_year: int | None,
+    row_iso: str,
+) -> bool:
+    """Reject cross-year collisions while still allowing late-year deadlines for next-year conferences (e.g. ICLR 2027 due Oct 2026)."""
+    if new_year is None or row_year is None or new_year == row_year:
+        return True
+    exp_new = _extract_explicit_year(new_name)
+    exp_row = _extract_explicit_year(row_name)
+    if exp_new is not None and exp_row is not None and exp_new != exp_row:
+        return False
+    if abs(new_year - row_year) > 1:
+        return False
+    # Allow 1-year offset ONLY when the earlier-year entry had no explicit year in its name and falls in Sep-Dec
+    try:
+        new_dt = date.fromisoformat(new_iso[:10])
+        row_dt = date.fromisoformat(row_iso[:10])
+    except ValueError:
+        return False
+    if new_year < row_year and exp_new is None and new_dt.month >= 9:
+        return True
+    if row_year < new_year and exp_row is None and row_dt.month >= 9:
+        return True
+    return False
+
+
 def stage_and_resolve_deadline(
     vault_db_path: Path,
     *,
@@ -262,15 +389,27 @@ def stage_and_resolve_deadline(
     anomaly_status = classify_deadline_anomaly(norm_iso, reference_date=reference_date)
 
     with db_session(vault_db_path) as conn:
+        # Exclude ANOMALOUS_DATE_NEEDS_REVIEW so a poisoned past date arriving first can NEVER poison a valid CFP!
         existing_rows = [
             dict(r)
-            for r in conn.execute("SELECT * FROM deadlines ORDER BY deadline_id ASC").fetchall()
+            for r in conn.execute(
+                "SELECT * FROM deadlines WHERE status != 'ANOMALOUS_DATE_NEEDS_REVIEW' ORDER BY deadline_id ASC"
+            ).fetchall()
         ]
 
         matched_row: dict[str, Any] | None = None
         best_sim = 0.0
         for row in existing_rows:
             if row["deadline_type"] != dtype:
+                continue
+            if not _years_compatible(
+                event_name,
+                year,
+                norm_iso,
+                str(row["event_name"]),
+                int(row["year"]) if row["year"] is not None else None,
+                str(row["deadline_iso"]),
+            ):
                 continue
             sim = event_similarity(event_name, slug, str(row["event_name"]), str(row["canonical_event_slug"]))
             if sim >= 0.72 and sim > best_sim:

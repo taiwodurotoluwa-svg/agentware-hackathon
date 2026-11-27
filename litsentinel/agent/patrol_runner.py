@@ -1039,7 +1039,7 @@ class PatrolRunner:
                 # Direct ingestion zombie check ONLY if the reference itself already printed a DOI
                 if ref.get("cited_doi"):
                     ref_v = await oracle.check_retraction_oracle(doi=ref["cited_doi"])
-                    if ref_v.status in {"RETRACTED", "CORRECTION", "EXPRESSION_OF_CONCERN"}:
+                    if ref_v.status in {"RETRACTED", "EXPRESSION_OF_CONCERN"}:
                         bundle.zombie_sweeps.append((ref_v, "ingestion"))
 
             for idx, clm in enumerate(state.verified_claims):

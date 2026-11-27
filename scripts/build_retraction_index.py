@@ -2,11 +2,14 @@
 
 Includes indexed (doi) AND (title_norm, first_author_norm) columns so air-gapped offline
 resolution works identically to live Crossref/OpenAlex oracles (SPEC.md §8.1).
+Rebuilds atomically via temp file + os.replace() so concurrent readers never see a partial DB.
 """
 
 from __future__ import annotations
 
+import os
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +20,7 @@ if str(_ROOT) not in sys.path:
 from litsentinel.integrity.oracles import upsert_retraction_records
 
 CURATED_RETRACTIONS: list[dict[str, Any]] = [
-    # Sandbox Scenario 1 & 2 centerpiece target (air-gapped offline + online parity)
+    # Sandbox Scenario 1 & 2 centerpiece target (air-gapped offline + online parity; synthetic 99999-z suffix)
     {
         "doi": "10.1038/s41591-024-99999-z",
         "title": "Synthetic Radiology Pretraining for Rapid Triage",
@@ -85,7 +88,7 @@ CURATED_RETRACTIONS: list[dict[str, Any]] = [
     {
         "doi": "10.1038/nature04533",
         "title": "A specific amyloid-beta protein assembly in the brain impairs memory",
-        "first_author": "Sylvain Lesne",
+        "first_author": "Sylvain Lesné",
         "year": 2006,
         "status": "RETRACTED",
         "retraction_date": "2024-06-24",
@@ -94,7 +97,7 @@ CURATED_RETRACTIONS: list[dict[str, Any]] = [
     {
         "doi": "10.1126/science.1066171",
         "title": "Self-assembled monolayer organic field-effect transistors",
-        "first_author": "Jan Hendrik Schon",
+        "first_author": "Jan Hendrik Schön",
         "year": 2001,
         "status": "RETRACTED",
         "retraction_date": "2002-11-01",
@@ -154,8 +157,9 @@ CURATED_RETRACTIONS: list[dict[str, Any]] = [
         "retraction_date": "2010-08-20",
         "retraction_reason": "Raw coding data did not support reported findings",
     },
+    # Synthetic EoC & Correction demo records strictly under Crossref's reserved test prefix (10.5555/...)
     {
-        "doi": "10.1016/j.patrec.2020.05.012",
+        "doi": "10.5555/litsentinel-eoc-2020",
         "title": "Automated deep learning classification of chest radiographs with synthetic augmentation",
         "first_author": "K. Verma",
         "year": 2020,
@@ -164,7 +168,7 @@ CURATED_RETRACTIONS: list[dict[str, Any]] = [
         "retraction_reason": "Concerns regarding train/test patient leakage in benchmark cohorts",
     },
     {
-        "doi": "10.1109/tpami.2022.0000001",
+        "doi": "10.5555/litsentinel-corr-2022",
         "title": "Zero-Shot Clinical Reasoning Benchmarks via Uncurated Web Scrapes",
         "first_author": "D. Mercer",
         "year": 2022,
@@ -176,9 +180,17 @@ CURATED_RETRACTIONS: list[dict[str, Any]] = [
 
 
 def build_index(db_path: Path) -> int:
-    if db_path.exists():
-        db_path.unlink()
-    return upsert_retraction_records(db_path, CURATED_RETRACTIONS)
+    """Atomically build data/retraction_index.db via temp file + os.replace()."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = db_path.with_name(f".{db_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        count = upsert_retraction_records(tmp_path, CURATED_RETRACTIONS)
+        os.replace(tmp_path, db_path)
+        return count
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 if __name__ == "__main__":

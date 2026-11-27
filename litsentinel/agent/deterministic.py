@@ -413,7 +413,7 @@ class DeterministicPlanner:
 
             if (
                 state.oracle_verdict is not None
-                and state.oracle_verdict.status in {"RETRACTED", "CORRECTION", "EXPRESSION_OF_CONCERN"}
+                and state.oracle_verdict.status in {"RETRACTED", "EXPRESSION_OF_CONCERN"}
                 and "query_vault_refs" not in state.completed_steps
             ):
                 state.completed_steps.add("query_vault_refs")
