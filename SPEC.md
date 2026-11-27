@@ -271,7 +271,7 @@ This section maps 1-to-1 to **`SAFETY.md`** in the final submission.
 > **Oluwanifemi / Peace (`@Peaceyy28`) holds complete creative authority** over LitSentinel's visual identity, color palette, accent hues, typography, spatial layout, card styling, animations, and interactive micro-delights. The *"Swiss Forensic Daylight"* tokens (§7.2) and Tekcify-inspired motion patterns (§7.3) are a **high-craft starting baseline, NOT a locked prison** — Peace (and her coding agent) may freely customize, swap, or elevate colors, fonts, layout choreography, and animations to make the UI as clean, attractive, and interactive as she wants without waiting for backend sign-off.
 >
 > **Only 6 Engineering Guardrails Are Locked (Everything Else Is Peace's Playground):**
-> 1. **Light Mode ONLY** (no dark theme toggle, no dark hero/terminal boxes; maintain WCAG AA ≥4.5:1 contrast on text & pills).
+> 1. **Light-Mode-First View (With Intentional Dark Accents Allowed)** (overall canvas & primary workspace stay crisp Light Mode with no dark-mode toggle; Peace MAY freely use high-contrast black/obsidian accent surfaces—such as bold dark pill CTAs, spotlight verdict/tombstone cards, dark footer, or high-contrast badges/bands—to make the light view pop; maintain WCAG AA ≥4.5:1 contrast on all light and dark surfaces).
 > 2. **Zero-Build Vanilla Stack** (`HTML5` + `CSS3` + Native ES Modules — served directly by FastAPI, zero npm build step, self-hosted fonts/inline SVGs so offline judges see the full design).
 > 3. **XSS & Strict-CSP Safety** (zero `innerHTML` for untrusted data, `safeUrl()` `http:`/`https:` only, CSSOM `el.style.setProperty(...)` under `style-src 'self'`, relative `/api/v1/...` paths + `X-LitSentinel-Client: ui`).
 > 4. **All §6 Contract Capabilities Wired** (Command Bar + Two-Mode Kill Switch + Tombstone Receipt, Live SSE Telemetry + Pipeline Rail + Budget Gauges + Forensics Drawer, Split-Pane Quarantine Diff + Approval Gate, Living Vault Workbench [Integrity/Zombie Radar, BibTeX, Deadlines/Conflicts, JSON Digest], Scoped Audit Replay Scrubber + Verify Chain).
@@ -288,12 +288,13 @@ Peace built Kairos with **zero-build Vanilla HTML5 + CSS3 (Custom Properties) + 
 | **3. Script Ordering / Global Collisions** | **Native Browser ES Modules** (`<script type="module" src="js/main.js">`) — pure browser JS, zero bundler, clean module imports. |
 | **4. `EventSource` Reconnects & Offline Judges** | `js/sse.js` sends `after_seq`, handles `snapshot`/`terminal` (instant `es.close()`), and falls back to REST polling. Fonts (`Plus Jakarta Sans`, `Newsreader`, `JetBrains Mono` minimal `.woff2` subsets, ~120 KB total) and inline Lucide SVG icons are **self-hosted inside `frontend/fonts/`** — 100% offline-proof and strict CSP compliant! |
 
-### 7.2 Visual Language: "Swiss Forensic Daylight" (Light Mode Only)
+### 7.2 Visual Language: "Swiss Forensic Daylight" (Light-Mode View + High-Contrast Obsidian Accents)
 | Token | Value | Role |
 | :--- | :--- | :--- |
 | `--bg-canvas` | `#F5F6F8` | Matte gallery-paper cool alabaster canvas background |
 | `--bg-surface` | `#FFFFFF` | Elevated pure-white cards, drawers, sticky command bar |
 | `--bg-subtle` | `#EEF1F5` | Soft recessed light-paper tint for BibTeX, code diffs, audit JSON, table headers |
+| `--bg-obsidian` | `#0B0D12` (text `#FFFFFF` / muted `#94A3B8`) | Optional high-contrast dark accent surface (bold pill CTAs, Tombstone/Verdict spotlight panel, footer, or contrast badges inside the light view) |
 | `--border-keyline` | `0 0 0 1px rgba(15, 23, 42, 0.07)` | Crisp architectural hairline keylines (replaces heavy borders) |
 | `--shadow-elevated` | `0 0 0 1px rgba(15,23,42,0.06), 0 1px 2px rgba(15,23,42,0.05), 0 20px 40px -28px rgba(15,23,42,0.28)` | Layered crisp grounding + diffused ambient drop shadow |
 | `--ink-primary` | `#0F172A` | Deep slate primary ink (contrast > 15:1) |
@@ -324,7 +325,7 @@ Inspired by tactile editorial motion (`tekcify.com`), adapted strictly for **Lig
 7. **Inline Vertical-Cycling Activity Squircle & Tilted Pastel Status Stickers:** Inside the Command Bar status pill, a beveled squircle smoothly cycles the live stage icon vertically with zero layout shift during active patrols; lightly rotated (`±2deg`) pastel `.sticker-tag` pills (using WCAG-AA `-ink` tokens) highlight high-signal verdicts (`RETROACTIVE CATCH`, `QUARANTINED`, `CHAIN VERIFIED`).
 8. **Opt-In Zero-Asset Procedural Web Audio Micro-Feedback (Default OFF, P6 stretch):** Rendered and wired ONLY in P6 inside `js/motion.js` (never an unwired dead button in P1!); an animated 4-bar equalizer toggle in the Command Bar synthesizes subtle pure Web Audio API ticks/chimes (zero `.wav`/`.mp3` files!) for Quarantine catches, Approvals, and Kill Switch activation.
 - **Universal Reduced-Motion Guard:** Global `@media (prefers-reduced-motion: reduce)` zeroes animation durations, disables 3D tilt/sheen sweeps, switches any 3D flip to plain `hidden` show/hide, and preserves instant functional transitions.
-- **Intentionally Excluded Patterns (72h Scope & CSP Discipline):** Zero Three.js/Matter.js 3D physics canvases, zero GSAP/Lenis scroll-jacking, zero pure-black dark bands, zero `data:image/svg+xml` custom cursor overrides.
+- **Intentionally Excluded Patterns (72h Scope & CSP Discipline):** Zero Three.js/Matter.js 3D physics canvases, zero GSAP/Lenis scroll-jacking, zero full dark-mode theme toggle, zero `data:image/svg+xml` custom cursor overrides.
 
 ### 7.4 Navigation Hierarchy & 7 Signature Interactive Components
 *(Cleanly distinct from `kairos`: Operations, Security Forensics, and Living Disk Artifacts are the primary hero views organized under **4 spacious top-level tabs**: `Mission Control`, `Quarantine & Approvals`, `Living Vault`, `Audit Replay`!)*
