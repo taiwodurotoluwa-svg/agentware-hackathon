@@ -25,6 +25,7 @@ from litsentinel.config import (
     load_watchlist,
     to_posix_rel,
 )
+from litsentinel.ingest.supervisor import ParserSupervisor
 from litsentinel.models import (
     ApprovalDecideRequest,
     AuditVerifyResponse,
@@ -136,12 +137,14 @@ def create_app(
     vault_store = VaultStore(cfg.vault_db_path)
     audit_registry = AuditRegistry(scrubber)
     sse_broker = SSEBroker(scrubber=scrubber, counts_fn=vault_store.counts, heartbeat_sec=15.0)
+    parser_supervisor = ParserSupervisor(default_timeout_sec=10.0)
     kill_coordinator = KillCoordinator(
         settings=cfg,
         control_store=control_store,
         audit_registry=audit_registry,
         regenerate_fn=lambda: regenerate_derived_files(cfg, scrubber),
     )
+    kill_coordinator.register_worker_terminator(parser_supervisor.terminate_active)
     kill_coordinator.register_terminal_callback(
         lambda rid, tomb: sse_broker.publish(
             rid,
@@ -168,7 +171,10 @@ def create_app(
             kill_coordinator.install_signal_handlers(asyncio.get_running_loop())
         except Exception:
             pass
-        yield
+        try:
+            yield
+        finally:
+            parser_supervisor.close()
 
     app = FastAPI(title="LitSentinel Mission Control API", version=SCHEMA_VERSION, lifespan=lifespan)
     app.state.settings = cfg
@@ -179,6 +185,7 @@ def create_app(
     app.state.vault_store = vault_store
     app.state.audit_registry = audit_registry
     app.state.sse_broker = sse_broker
+    app.state.parser_supervisor = parser_supervisor
     app.state.kill_coordinator = kill_coordinator
     app.state.runner = runner
     app.state.run_lock = asyncio.Lock()

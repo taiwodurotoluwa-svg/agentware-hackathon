@@ -1,0 +1,2 @@
+[00:01:12] Advisor: Quick reminder for everyone in the reading group — the ICML paper deadline is January 28, 2027.
+[00:01:35] Advisor: Also check out arXiv:2601.01001 on autonomous clinical triage agents before Friday.

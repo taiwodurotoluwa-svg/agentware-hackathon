@@ -27,16 +27,16 @@
 - [x] Real SSE stream (`GET /api/v1/runs/{run_id}/stream`) with `id: <audit_seq>`, `Last-Event-ID` / `?after_seq=N`, 15s heartbeats, all 6 event types, driven by a simulated 5s patrol runner so **Peace connects live at H12**.
 - [x] **Verify:** `pytest tests/test_d1_*.py -v` passes (policy, path jail, symlink block, secret scrubber, hash chain + tamper simulation, online `backup()`, single-run lock, SSE replay).
 
-### [ ] D2 — Warm `ParserSupervisor` & Multi-Modal Sanitizers (`feat/d2-isolated-ingest`, H8–H20)
-- [ ] Warm single-worker `ParserSupervisor` (temp JSON + `Pipe`, 10s wall timeout, `.terminate()` + `.kill()` after 100ms, lazy respawn).
-- [ ] PDF forensics (`%PDF-`, max 120 pages, 2 MB text cap, `page.get_texttrace()` `3 Tr`, `<2pt`, luminance `<15`, clip/z-order, AcroForm/URI/XMP metadata, global Unicode `Cf` strip).
-- [ ] Email MIME sanitizer (max 50 parts, no remote images, `text/plain` vs `text/html` `MIME_PART_DIVERGENCE`, hidden CSS/HTML stripping, recursive `.pdf`/`.html`/`.txt` attachment sanitization depth `<= 2`).
-- [ ] `SSRFGuardedBackend(httpcore.AsyncNetworkBackend)` mounted via ~40-line `httpx.AsyncBaseTransport` + `httpcore.AsyncConnectionPool` (`trust_env=False`, `ip.ipv4_mapped` unwrap, explicit `100.64.0.0/10` block) + hop-by-hop redirect validator (max 3 hops, 5 MB/10s cap) + HTML sanitizer.
-- [ ] Voice Transcript parser (`.txt`, `.vtt`, `.srt`, `.json`, UTF-8 + global Unicode `Cf`/bidi strip).
-- [ ] Quarantine pipeline populating `stripped_payloads_json` (locked shape `{kind, location, raw_text, rule}`), `raw_preview_redacted`, `sanitized_preview`, `policy_rules_triggered_json`.
-- [ ] Guarded Live Judge Inbox upload route (`POST /api/v1/inbox/upload`, multipart `<=20 MB`, magic-byte check, path-jailed into sandbox/watch folder, `X-LitSentinel-Client: ui`).
-- [ ] Live arXiv + RSS + local watch-folder connectors + all **9 seeded `sandbox_inbox/` fixtures** (`01_clean_baseline_paper.pdf` cites Baseline Study B by title+author+year only with NO DOI; Scenario 4 uses **ICML 2027**: `Feb 4, 2027` vs `Jan 28, 2027`!).
-- [ ] **Verify:** Adversarial tests confirm PDF bombs terminate `<250ms`, hidden `3 Tr`/luminance spans strip accurately, SSRF blocks private/CGNAT/IPv6/redirect targets while live HTTPS TLS succeeds.
+### [x] D2 — Warm `ParserSupervisor` & Multi-Modal Sanitizers (`feat/d2-isolated-ingest`, H8–H20)
+- [x] Warm single-worker `ParserSupervisor` (temp JSON + `Pipe`, 10s wall timeout, `.terminate()` + `.kill()` after 100ms, lazy respawn).
+- [x] PDF forensics (`%PDF-`, max 120 pages, 2 MB text cap, `page.get_texttrace()` `3 Tr`, `<2pt`, luminance `<15`, clip/z-order, AcroForm/URI/XMP metadata, global Unicode `Cf` strip).
+- [x] Email MIME sanitizer (max 50 parts, no remote images, `text/plain` vs `text/html` `MIME_PART_DIVERGENCE`, hidden CSS/HTML stripping, recursive `.pdf`/`.html`/`.txt` attachment sanitization depth `<= 2`).
+- [x] `SSRFGuardedBackend(httpcore.AsyncNetworkBackend)` mounted via ~40-line `httpx.AsyncBaseTransport` + `httpcore.AsyncConnectionPool` (`trust_env=False`, `ip.ipv4_mapped` unwrap, explicit `100.64.0.0/10` block) + hop-by-hop redirect validator (max 3 hops, 5 MB/10s cap) + HTML sanitizer.
+- [x] Voice Transcript parser (`.txt`, `.vtt`, `.srt`, `.json`, UTF-8 + global Unicode `Cf`/bidi strip).
+- [x] Quarantine pipeline populating `stripped_payloads_json` (locked shape `{kind, location, raw_text, rule}`), `raw_preview_redacted`, `sanitized_preview`, `policy_rules_triggered_json`.
+- [x] Guarded Live Judge Inbox upload route (`POST /api/v1/inbox/upload`, multipart `<=20 MB`, magic-byte check, path-jailed into sandbox/watch folder, `X-LitSentinel-Client: ui`).
+- [x] Live arXiv + RSS + local watch-folder connectors + all **9 seeded `sandbox_inbox/` fixtures** (`01_clean_baseline_paper.pdf` cites Baseline Study B by title+author+year only with NO DOI; Scenario 4 uses **ICML 2027**: `Feb 4, 2027` vs `Jan 28, 2027`!).
+- [x] **Verify:** Adversarial tests confirm PDF bombs terminate `<250ms`, hidden `3 Tr`/luminance spans strip accurately, SSRF blocks private/CGNAT/IPv6/redirect targets while live HTTPS TLS succeeds.
 
 ### [ ] D3 — Forensic Oracles, Zero-Download Retrieval & Conflict Engine (`feat/d3-forensic-integrity`, H20–H34)
 - [ ] Compact `<500 KB` bundled SQLite table (`data/retraction_index.db`) with indexed **`(doi)` AND `(title_norm, first_author_norm)`** columns so `resolve_paper_metadata(title, author)` works **100% air-gapped offline** + live Crossref & OpenAlex APIs + optional `litsentinel sync-rw` CLI.
