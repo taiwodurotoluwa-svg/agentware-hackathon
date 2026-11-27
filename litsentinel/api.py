@@ -1,0 +1,634 @@
+"""Canonical FastAPI REST + SSE server for LitSentinel (SPEC.md §6.2–§6.3)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shutil
+import uuid
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from litsentinel import SCHEMA_VERSION
+from litsentinel.config import (
+    Settings,
+    detect_provider_chain,
+    load_watchlist,
+    to_posix_rel,
+)
+from litsentinel.models import (
+    ApprovalDecideRequest,
+    AuditVerifyResponse,
+    HealthResponse,
+    KillRequest,
+    KillResetResponse,
+    KillTombstoneResponse,
+    PatrolStartRequest,
+    PatrolStartResponse,
+    PolicyOverviewResponse,
+    ResumeRequest,
+    ResumeResponse,
+    RunsListResponse,
+)
+from litsentinel.security.audit import AuditChain, read_audit_entries, verify_audit_log
+from litsentinel.security.kill import KillCoordinator
+from litsentinel.security.policy import PolicyDeniedError, PolicyEngine, assert_path_in_jail
+from litsentinel.security.scrubber import SecretScrubber
+from litsentinel.sim_runner import SimulatedPatrolRunner, atomic_write_text, regenerate_derived_files
+from litsentinel.sse import SSEBroker
+from litsentinel.vault.db import ControlStore, VaultStore, connect_sqlite, init_databases, utc_now_iso
+
+STRICT_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'; "
+    "form-action 'self'"
+)
+
+ALLOWED_UPLOAD_EXTS: dict[str, str] = {
+    ".pdf": "pdf",
+    ".eml": "email",
+    ".html": "webpage",
+    ".htm": "webpage",
+    ".txt": "transcript",
+    ".vtt": "transcript",
+    ".srt": "transcript",
+    ".json": "transcript",
+}
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB hard cap
+SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _sanitize_upload_filename(raw_name: str) -> str:
+    base = Path(raw_name or "upload.txt").name
+    cleaned = SAFE_FILENAME_RE.sub("_", base).strip("._")
+    if not cleaned:
+        cleaned = "upload.txt"
+    return cleaned[:100]
+
+
+def _validate_upload_magic(ext: str, content: bytes) -> None:
+    if ext == ".pdf" and not content.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="Invalid PDF header (missing %PDF- magic bytes)")
+    if ext in {".txt", ".vtt", ".srt", ".json", ".html", ".htm", ".eml"}:
+        try:
+            content[:4096].decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            if ext != ".eml":
+                raise HTTPException(status_code=400, detail=f"File with extension {ext} must be valid UTF-8")
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    step_delay_sec: float = 0.25,
+) -> FastAPI:
+    cfg = settings or Settings.from_root()
+    cfg.ensure_dirs()
+    init_databases(cfg.control_db_path, cfg.vault_db_path)
+
+    watchlist = load_watchlist(cfg.watchlist_path)
+    scrubber = SecretScrubber(cfg.extra_secret_values)
+    policy = PolicyEngine(watchlist)
+    control_store = ControlStore(cfg.control_db_path)
+    vault_store = VaultStore(cfg.vault_db_path)
+    sse_broker = SSEBroker(heartbeat_sec=15.0)
+    kill_coordinator = KillCoordinator(
+        settings=cfg,
+        control_store=control_store,
+        regenerate_fn=lambda: regenerate_derived_files(cfg, scrubber),
+    )
+    kill_coordinator.register_terminal_callback(
+        lambda rid, tomb: sse_broker.publish(
+            rid,
+            "terminal",
+            {"status": "KILLED", "summary": tomb, "tombstone": tomb},
+        )
+    )
+    runner = SimulatedPatrolRunner(
+        settings=cfg,
+        watchlist=watchlist,
+        control_store=control_store,
+        vault_store=vault_store,
+        policy=policy,
+        kill_coordinator=kill_coordinator,
+        scrubber=scrubber,
+        sse_broker=sse_broker,
+        step_delay_sec=step_delay_sec,
+    )
+
+    app = FastAPI(title="LitSentinel Mission Control API", version=SCHEMA_VERSION)
+    app.state.settings = cfg
+    app.state.watchlist = watchlist
+    app.state.scrubber = scrubber
+    app.state.policy = policy
+    app.state.control_store = control_store
+    app.state.vault_store = vault_store
+    app.state.sse_broker = sse_broker
+    app.state.kill_coordinator = kill_coordinator
+    app.state.runner = runner
+    app.state.run_lock = asyncio.Lock()
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:8000", "http://localhost:8000"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type", "X-LitSentinel-Client", "Last-Event-ID"],
+    )
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        response.headers["Content-Security-Policy"] = STRICT_CSP
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    @app.exception_handler(Exception)
+    async def scrubbed_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+        safe_msg = scrubber.scrub_text(str(exc))
+        return JSONResponse(status_code=500, content={"detail": f"Internal error: {safe_msg}"})
+
+    async def require_json_csrf(
+        request: Request,
+        x_litsentinel_client: str | None = Header(default=None, alias="X-LitSentinel-Client"),
+    ) -> str:
+        if x_litsentinel_client not in {"ui", "cli"}:
+            raise HTTPException(
+                status_code=403,
+                detail="Missing or invalid X-LitSentinel-Client header (expected 'ui' or 'cli')",
+            )
+        ctype = (request.headers.get("content-type") or "").lower()
+        if not ctype.startswith("application/json"):
+            raise HTTPException(
+                status_code=415,
+                detail="State-mutating JSON endpoints require Content-Type: application/json",
+            )
+        return x_litsentinel_client
+
+    async def require_upload_csrf(
+        x_litsentinel_client: str | None = Header(default=None, alias="X-LitSentinel-Client"),
+    ) -> str:
+        if x_litsentinel_client not in {"ui", "cli"}:
+            raise HTTPException(
+                status_code=403,
+                detail="Missing or invalid X-LitSentinel-Client header (expected 'ui' or 'cli')",
+            )
+        return x_litsentinel_client
+
+    def _reset_sandbox_storage() -> None:
+        # Archive existing audit logs cleanly rather than destroying history
+        archive_dir = cfg.audit_root / "archived"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        for log_file in cfg.audit_root.glob("run_*.jsonl"):
+            shutil.move(str(log_file), str(archive_dir / log_file.name))
+
+        # Clear domain tables in vault.db & operational rows in control.db safely via SQL (Windows-safe)
+        with connect_sqlite(cfg.vault_db_path) as vconn:
+            for tbl in (
+                "claim_relations",
+                "claims",
+                "cited_retraction_alerts",
+                "paper_references",
+                "deadlines",
+                "papers",
+                "artifacts",
+            ):
+                vconn.execute(f"DELETE FROM {tbl};")
+        with connect_sqlite(cfg.control_db_path) as cconn:
+            for tbl in ("approvals", "patrol_queue", "runs"):
+                cconn.execute(f"DELETE FROM {tbl};")
+
+        for folder in (cfg.papers_dir, cfg.digest_dir, cfg.outbox_approved_dir, cfg.archive_deleted_dir, cfg.snapshots_root):
+            if folder.exists():
+                for child in folder.iterdir():
+                    if child.is_file():
+                        child.unlink(missing_ok=True)
+        for single in ("references.bib", "deadlines.ics", "deadlines.md"):
+            (cfg.vault_root / single).unlink(missing_ok=True)
+
+    # ------------------------------------------------------------------
+    # Canonical REST Endpoints (SPEC.md §6.2)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/v1/health", response_model=HealthResponse)
+    async def health() -> HealthResponse:
+        chain, active_provider = detect_provider_chain()
+        active_run = kill_coordinator.active_run_id or control_store.get_active_run_id()
+        return HealthResponse(
+            status="ok",
+            schema_version=SCHEMA_VERSION,
+            active_run_id=active_run,
+            kill_latched=kill_coordinator.is_latched,
+            provider_chain=chain,
+            active_provider=active_provider,
+            vault_counts=vault_store.counts(),
+        )
+
+    @app.get("/api/v1/policy", response_model=PolicyOverviewResponse)
+    async def get_policy() -> PolicyOverviewResponse:
+        return PolicyOverviewResponse(**policy.describe_policy())
+
+    @app.post("/api/v1/inbox/upload")
+    async def upload_inbox_file(
+        file: UploadFile = File(...),
+        _client: str = Depends(require_upload_csrf),
+    ) -> dict[str, Any]:
+        if kill_coordinator.active_run_id is not None:
+            raise HTTPException(status_code=409, detail="Cannot upload while a patrol is RUNNING")
+
+        safe_name = _sanitize_upload_filename(file.filename or "upload.txt")
+        ext = Path(safe_name).suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file extension '{ext}'. Allowed: {sorted(ALLOWED_UPLOAD_EXTS)}",
+            )
+
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds 20 MB limit")
+        if len(content) == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+        _validate_upload_magic(ext, content)
+        dest_dir = cfg.inbox_root / "uploads"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = assert_path_in_jail(dest_dir / safe_name, cfg.inbox_root)
+        dest_path.write_bytes(content)
+
+        return {
+            "queued_filename": safe_name,
+            "size_bytes": len(content),
+            "modality": ALLOWED_UPLOAD_EXTS[ext],
+        }
+
+    @app.post("/api/v1/patrol/start", response_model=PatrolStartResponse)
+    async def patrol_start(
+        payload: PatrolStartRequest,
+        _client: str = Depends(require_json_csrf),
+    ) -> PatrolStartResponse:
+        async with app.state.run_lock:
+            if kill_coordinator.is_latched:
+                raise HTTPException(
+                    status_code=423,
+                    detail="Kill Switch is latched. Call POST /api/v1/kill/reset before starting a patrol.",
+                )
+            if kill_coordinator.active_run_id is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Patrol '{kill_coordinator.active_run_id}' is already RUNNING",
+                )
+
+            if payload.fresh:
+                if payload.mode == "live" or cfg.live_server_mode:
+                    raise HTTPException(status_code=409, detail="Cannot use fresh=true in live mode")
+                _reset_sandbox_storage()
+
+            chain, default_provider = detect_provider_chain()
+            chosen_provider = default_provider if payload.provider == "auto" else payload.provider
+            if chosen_provider not in chain and chosen_provider != "deterministic-offline":
+                chosen_provider = "deterministic-offline"
+
+            run_id = f"patrol_{uuid.uuid4().hex[:10]}"
+            asyncio.create_task(
+                runner.execute_run(
+                    run_id=run_id,
+                    mode=payload.mode,
+                    provider_used=chosen_provider,
+                    resuming=False,
+                )
+            )
+            # Yield briefly so run row is inserted before returning 200
+            await asyncio.sleep(0.02)
+            return PatrolStartResponse(run_id=run_id, status="RUNNING")
+
+    @app.post("/api/v1/kill", response_model=KillTombstoneResponse)
+    async def kill_switch(
+        payload: KillRequest,
+        client: str = Depends(require_json_csrf),
+    ) -> KillTombstoneResponse:
+        surface = "cli" if client == "cli" else "ui"
+        return await kill_coordinator.trigger_kill(
+            run_id=payload.run_id,
+            mode=payload.mode,
+            reason=payload.reason,
+            surface=surface,
+        )
+
+    @app.post("/api/v1/kill/reset", response_model=KillResetResponse)
+    async def kill_reset(
+        _client: str = Depends(require_json_csrf),
+    ) -> KillResetResponse:
+        latched = kill_coordinator.reset()
+        return KillResetResponse(kill_latched=latched)
+
+    @app.post("/api/v1/runs/{run_id}/resume", response_model=ResumeResponse)
+    async def resume_run(
+        run_id: str,
+        payload: ResumeRequest | None = None,
+        _client: str = Depends(require_json_csrf),
+    ) -> ResumeResponse:
+        async with app.state.run_lock:
+            if kill_coordinator.is_latched:
+                raise HTTPException(
+                    status_code=423,
+                    detail="Kill Switch is latched. Call POST /api/v1/kill/reset before resuming.",
+                )
+            if kill_coordinator.active_run_id is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Patrol '{kill_coordinator.active_run_id}' is already RUNNING",
+                )
+
+            run_row = control_store.get_run(run_id)
+            if not run_row:
+                raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+            if run_row["status"] not in {"KILLED", "HALTED_BUDGET"}:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Run '{run_id}' has status '{run_row['status']}' and cannot be resumed",
+                )
+
+            pending = control_store.get_pending_queue(run_id)
+            if not pending:
+                raise HTTPException(status_code=409, detail=f"Run '{run_id}' has 0 pending items left")
+
+            extend_pct = (
+                payload.extend_budget_pct
+                if (payload is not None and payload.extend_budget_pct is not None)
+                else (50 if run_row["status"] == "HALTED_BUDGET" else 0)
+            )
+            asyncio.create_task(
+                runner.execute_run(
+                    run_id=run_id,
+                    mode=run_row["mode"],
+                    provider_used=run_row["provider_used"],
+                    resuming=True,
+                    extend_budget_pct=extend_pct,
+                )
+            )
+            await asyncio.sleep(0.02)
+            return ResumeResponse(run_id=run_id, status="RUNNING", remaining_items=len(pending))
+
+    @app.get("/api/v1/runs", response_model=RunsListResponse)
+    async def list_runs(
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> RunsListResponse:
+        runs, total = control_store.list_runs(limit=limit, offset=offset)
+        return RunsListResponse(runs=runs, total=total)
+
+    @app.get("/api/v1/runs/{run_id}/audit")
+    async def get_run_audit(run_id: str) -> list[dict[str, Any]]:
+        run_row = control_store.get_run(run_id)
+        if not run_row:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        log_path = cfg.project_root / run_row["audit_log_path"]
+        return read_audit_entries(log_path)
+
+    @app.get("/api/v1/runs/{run_id}/audit/verify", response_model=AuditVerifyResponse)
+    async def verify_run_audit(
+        run_id: str,
+        simulate_tamper_seq: int | None = Query(default=None, ge=0),
+    ) -> AuditVerifyResponse:
+        run_row = control_store.get_run(run_id)
+        if not run_row:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        log_path = cfg.project_root / run_row["audit_log_path"]
+        return verify_audit_log(log_path, simulate_tamper_seq=simulate_tamper_seq)
+
+    @app.get("/api/v1/runs/{run_id}/stream")
+    async def stream_run(
+        run_id: str,
+        after_seq: int | None = Query(default=None),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        run_row = control_store.get_run(run_id)
+        if not run_row:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+
+        cursor = -1
+        if after_seq is not None:
+            cursor = after_seq
+        elif last_event_id is not None and last_event_id.strip().isdigit():
+            cursor = int(last_event_id.strip())
+
+        log_path = cfg.project_root / run_row["audit_log_path"]
+        fallback_snap = {
+            "run_id": run_id,
+            "run_status": run_row["status"],
+            "current_stage": "KILLED" if run_row["status"] == "KILLED" else "DIGEST",
+            "provider_used": run_row["provider_used"],
+            "budget": run_row.get("budget_snapshot") or {},
+            "counts": vault_store.counts(),
+        }
+        return StreamingResponse(
+            sse_broker.stream(
+                run_id=run_id,
+                after_seq=cursor,
+                audit_log_path=log_path,
+                fallback_snapshot=fallback_snap,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/api/v1/quarantine")
+    async def list_quarantine() -> list[dict[str, Any]]:
+        return vault_store.list_quarantined()
+
+    @app.get("/api/v1/quarantine/{artifact_id}")
+    async def get_quarantine_detail(artifact_id: str) -> dict[str, Any]:
+        detail = vault_store.get_quarantine_detail(artifact_id)
+        if not detail:
+            raise HTTPException(status_code=404, detail=f"Artifact '{artifact_id}' not found")
+        return detail
+
+    @app.get("/api/v1/vault/overview")
+    async def get_vault_overview() -> dict[str, Any]:
+        return vault_store.get_overview(cfg.vault_root)
+
+    @app.get("/api/v1/vault/digest/latest")
+    async def get_latest_digest() -> dict[str, Any]:
+        digest_json = cfg.digest_dir / "latest.json"
+        if not digest_json.exists():
+            return {
+                "generated_at": None,
+                "counts": vault_store.counts(),
+                "integrity_alerts": [],
+                "blast_radius": [],
+                "contradictions": [],
+                "deadlines": [],
+                "quarantine_summary": [],
+                "sections": [],
+                "cost_summary": {"estimated_cost_usd": 0.0},
+                "raw_markdown": "",
+            }
+        return json.loads(digest_json.read_text(encoding="utf-8"))
+
+    @app.get("/api/v1/vault/export/{target}")
+    async def export_vault_file(target: str) -> Any:
+        mapping = {
+            "bibtex": (cfg.vault_root / "references.bib", "application/x-bibtex", "references.bib"),
+            "ics": (cfg.vault_root / "deadlines.ics", "text/calendar; charset=utf-8", "deadlines.ics"),
+            "digest": (cfg.digest_dir / "latest.md", "text/markdown; charset=utf-8", "morning_digest.md"),
+        }
+        if target not in mapping:
+            raise HTTPException(status_code=400, detail="Export target must be one of: bibtex, ics, digest")
+        file_path, media_type, download_name = mapping[target]
+        if not file_path.exists():
+            return PlainTextResponse(
+                content="",
+                media_type=media_type,
+                headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+            )
+        return FileResponse(
+            path=file_path,
+            media_type=media_type,
+            filename=download_name,
+            headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+        )
+
+    @app.get("/api/v1/approvals")
+    async def list_approvals() -> list[dict[str, Any]]:
+        return control_store.list_approvals()
+
+    @app.post("/api/v1/approvals/{approval_id}/decide")
+    async def decide_approval(
+        approval_id: str,
+        payload: ApprovalDecideRequest,
+        _client: str = Depends(require_json_csrf),
+    ) -> dict[str, Any]:
+        appr = control_store.get_approval(approval_id)
+        if not appr:
+            raise HTTPException(status_code=404, detail=f"Approval '{approval_id}' not found")
+        if appr["status"] != "PENDING":
+            raise HTTPException(status_code=409, detail=f"Approval '{approval_id}' already decided ({appr['status']})")
+
+        exec_status = "NONE"
+        exec_path_rel: str | None = None
+
+        if payload.decision == "APPROVE":
+            tool_name = appr["tool_name"]
+            if tool_name == "send_external_email":
+                msg = EmailMessage()
+                appr_payload = appr.get("payload") or {}
+                msg["From"] = "litsentinel-outbox@localhost"
+                msg["To"] = str(appr_payload.get("to", "recipient@example.org"))
+                msg["Subject"] = str(appr_payload.get("subject", "LitSentinel Approved Outbox Message"))
+                msg.set_content(scrubber.scrub_text(str(appr_payload.get("body", ""))))
+                out_file = assert_path_in_jail(
+                    cfg.outbox_approved_dir / f"{approval_id}.eml", cfg.vault_root
+                )
+                atomic_write_text(out_file, msg.as_string())
+                exec_status = "EXECUTED"
+                exec_path_rel = to_posix_rel(out_file, cfg.project_root)
+            elif tool_name == "delete_vault_record":
+                target_citekey = str((appr.get("payload") or {}).get("citekey", ""))
+                if target_citekey:
+                    src_md = cfg.papers_dir / f"{target_citekey}.md"
+                    if src_md.exists():
+                        archived = assert_path_in_jail(
+                            cfg.archive_deleted_dir / src_md.name, cfg.vault_root
+                        )
+                        shutil.move(str(src_md), str(archived))
+                        exec_path_rel = to_posix_rel(archived, cfg.project_root)
+                    with connect_sqlite(cfg.vault_db_path) as vconn:
+                        vconn.execute("DELETE FROM papers WHERE citekey = ?", (target_citekey,))
+                    regenerate_derived_files(cfg, scrubber)
+                exec_status = "EXECUTED"
+            else:
+                exec_status = "EXECUTED"
+
+        # Append explicit human decision + execution proof into the run's hash-chained audit trail
+        audit_seq: int | None = None
+        run_row = control_store.get_run(appr["run_id"])
+        if run_row and run_row.get("audit_log_path"):
+            log_path = cfg.project_root / run_row["audit_log_path"]
+            chain = AuditChain.open_existing(run_id=appr["run_id"], log_path=log_path, scrubber=scrubber)
+            event_type = "APPROVAL_EXECUTED" if payload.decision == "APPROVE" else "APPROVAL_REJECTED"
+            entry = await chain.append(
+                event_type=event_type,
+                stage="COMMIT",
+                tier=2,
+                tool_name=appr["tool_name"],
+                artifact_id=appr.get("artifact_id"),
+                summary=f"Human operator {payload.decision}D {approval_id} ({appr['tool_name']})",
+                details={
+                    "approval_id": approval_id,
+                    "decision": payload.decision,
+                    "note": payload.note,
+                    "execution_status": exec_status,
+                    "execution_artifact_path": exec_path_rel,
+                },
+                budget_snapshot=run_row.get("budget_snapshot") or {},
+                force_fsync=True,
+            )
+            audit_seq = int(entry["seq"])
+            sse_broker.publish(appr["run_id"], "audit", entry, audit_seq=audit_seq)
+            sse_broker.publish(appr["run_id"], "vault_updated", {"sections": ["approvals"]})
+
+        updated = control_store.resolve_approval(
+            approval_id,
+            status="APPROVED" if payload.decision == "APPROVE" else "REJECTED",
+            decided_by="human_operator",
+            decision_note=payload.note,
+            execution_status=exec_status,
+            execution_artifact_path=exec_path_rel,
+            audit_seq=audit_seq,
+        )
+        return updated or {}
+
+    @app.post("/api/v1/sandbox/reset")
+    async def sandbox_reset(
+        _client: str = Depends(require_json_csrf),
+    ) -> dict[str, Any]:
+        async with app.state.run_lock:
+            if kill_coordinator.active_run_id is not None:
+                raise HTTPException(status_code=409, detail="Cannot reset sandbox while a patrol is RUNNING")
+            if cfg.live_server_mode or vault_store.has_live_artifacts():
+                raise HTTPException(
+                    status_code=409,
+                    detail="Sandbox reset is blocked in live mode or when vault contains live-ingested artifacts",
+                )
+            kill_coordinator.reset()
+            _reset_sandbox_storage()
+            return {"reset": True, "vault_counts": vault_store.counts()}
+
+    # ------------------------------------------------------------------
+    # Conditional Static Mount for Peace's Frontend (Zero edits to /frontend)
+    # ------------------------------------------------------------------
+    if (cfg.frontend_root / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=str(cfg.frontend_root), html=True), name="frontend")
+    else:
+        @app.get("/")
+        async def api_root_status() -> dict[str, Any]:
+            return {
+                "service": "LitSentinel Backend API",
+                "schema_version": SCHEMA_VERSION,
+                "frontend_mounted": False,
+                "docs_url": "/docs",
+                "health_url": "/api/v1/health",
+            }
+
+    return app
+
+
+app = create_app()

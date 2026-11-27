@@ -18,14 +18,14 @@
 
 ## Milestones & Acceptance Checklists
 
-### [ ] D1 — Real Server, Safety Kernel & Canonical Contract (`feat/d1-safety-kernel-api`, H0–H8)
-- [ ] Package scaffold (`litsentinel/`), `requirements.txt`, `.env.example`, `watchlist.yaml`, `pricing.py`.
-- [ ] Split SQLite `WAL` schemas (`vault/control.db` + `vault/vault.db` including `paper_references`) + online `sqlite3.Connection.backup()` snapshot/restore helper.
-- [ ] `PolicyEngine`: `Path.resolve().is_relative_to()` + `os.path.islink()` segment guard, 3-tier tool checks, Tier-1 rate/sanity caps (`approval <= 1`, `0 if tainted`, `deadline <= 3`), unified `SecretScrubber` (exact + base64 + URL-encoded env secrets across all 4 sinks).
-- [ ] Cross-platform `KillCoordinator` (`SIGINT`/`SIGTERM`, `.KILL_SWITCH`, CLI, `POST /api/v1/kill` — NO `SIGUSR1`!), commit mutex, single-active-run lock (`409 Conflict` / `423 Locked`), idempotent `POST /api/v1/kill/reset`, serialized SHA-256 `AuditChain` + read-only `?simulate_tamper_seq=N` on `/audit/verify`.
-- [ ] Canonical FastAPI REST endpoints (§6.2, including `GET /api/v1/policy` read-only watchlist/policy inspector, `{"runs":[...],"total":N}` envelope, `409` on `/sandbox/reset` if live/active) + strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`) + same-origin CORS + `X-LitSentinel-Client` anti-CSRF (`content_type.startswith("application/json")`, accepting `{}` on bodyless POSTs) + static `/frontend` mount.
-- [ ] Real SSE stream (`GET /api/v1/runs/{run_id}/stream`) with `id: <audit_seq>`, `Last-Event-ID` / `?after_seq=N`, 15s heartbeats, all 6 event types, driven by a simulated 5s patrol runner so **Peace connects live at H12**.
-- [ ] **Verify:** `pytest tests/test_d1_*.py -v` passes (policy, path jail, symlink block, secret scrubber, hash chain + tamper simulation, online `backup()`, single-run lock, SSE replay).
+### [x] D1 — Real Server, Safety Kernel & Canonical Contract (`feat/d1-safety-kernel-api`, H0–H8)
+- [x] Package scaffold (`litsentinel/`), `requirements.txt`, `.env.example`, `watchlist.yaml`, `pricing.py`.
+- [x] Split SQLite `WAL` schemas (`vault/control.db` + `vault/vault.db` including `paper_references`) + online `sqlite3.Connection.backup()` snapshot/restore helper.
+- [x] `PolicyEngine`: `Path.resolve().is_relative_to()` + `os.path.islink()` segment guard, 3-tier tool checks, Tier-1 rate/sanity caps (`approval <= 1`, `0 if tainted`, `deadline <= 3`), unified `SecretScrubber` (exact + base64 + URL-encoded env secrets across all 4 sinks).
+- [x] Cross-platform `KillCoordinator` (`SIGINT`/`SIGTERM`, `.KILL_SWITCH`, CLI, `POST /api/v1/kill` — NO `SIGUSR1`!), commit mutex, single-active-run lock (`409 Conflict` / `423 Locked`), idempotent `POST /api/v1/kill/reset`, serialized SHA-256 `AuditChain` + read-only `?simulate_tamper_seq=N` on `/audit/verify`.
+- [x] Canonical FastAPI REST endpoints (§6.2, including `GET /api/v1/policy` read-only watchlist/policy inspector, `{"runs":[...],"total":N}` envelope, `409` on `/sandbox/reset` if live/active) + strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`) + same-origin CORS + `X-LitSentinel-Client` anti-CSRF (`content_type.startswith("application/json")`, accepting `{}` on bodyless POSTs) + static `/frontend` mount.
+- [x] Real SSE stream (`GET /api/v1/runs/{run_id}/stream`) with `id: <audit_seq>`, `Last-Event-ID` / `?after_seq=N`, 15s heartbeats, all 6 event types, driven by a simulated 5s patrol runner so **Peace connects live at H12**.
+- [x] **Verify:** `pytest tests/test_d1_*.py -v` passes (policy, path jail, symlink block, secret scrubber, hash chain + tamper simulation, online `backup()`, single-run lock, SSE replay).
 
 ### [ ] D2 — Warm `ParserSupervisor` & Multi-Modal Sanitizers (`feat/d2-isolated-ingest`, H8–H20)
 - [ ] Warm single-worker `ParserSupervisor` (temp JSON + `Pipe`, 10s wall timeout, `.terminate()` + `.kill()` after 100ms, lazy respawn).
