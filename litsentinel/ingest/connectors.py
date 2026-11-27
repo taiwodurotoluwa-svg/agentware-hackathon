@@ -1,15 +1,26 @@
-"""Watch-folder discovery, quarantine persistence, and SSRF-safe arXiv/RSS connectors."""
+"""Watch-folder discovery, quarantine persistence, and defusedxml-safe arXiv/RSS connectors.
+
+Hardened against D2 adversarial audit (§2.5):
+- Uses defusedxml.ElementTree (blocks XXE & Billion Laughs XML bombs) and catches parse errors cleanly.
+- Sanitizes ALL untrusted arXiv & RSS/Atom text fields (title, summary, authors, content:encoded)
+  via strip_invisible_unicode + parse_html_content + score_prompt_injection.
+- Validates all extracted URLs strictly against http/https schemes (blocks javascript:, data:, file:).
+- Preserves status, tainted, risk_score, rules_triggered, and stripped_payloads on every feed item!
+"""
 
 from __future__ import annotations
 
 import json
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
+import defusedxml.ElementTree as ET
+import httpx
+
 from litsentinel.config import Settings, to_posix_rel
 from litsentinel.ingest.sanitizers import parse_html_content
+from litsentinel.ingest.unicode_clean import score_prompt_injection, strip_invisible_unicode
 from litsentinel.security.policy import PolicyDeniedError, assert_path_in_jail
 from litsentinel.security.scrubber import SecretScrubber
 from litsentinel.security.ssrf import SafeHttpFetcher
@@ -27,6 +38,23 @@ SUPPORTED_EXT_TO_MODALITY: dict[str, str] = {
 }
 
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+CONTENT_ENCODED_TAG = "{http://purl.org/rss/1.0/modules/content/}encoded"
+
+
+def _safe_http_url(raw_url: str | None) -> str | None:
+    """Allow ONLY http:// or https:// URLs with a non-empty host (blocks javascript:, data:, file:)."""
+    if not raw_url:
+        return None
+    cleaned = raw_url.strip()
+    try:
+        parsed = httpx.URL(cleaned)
+    except Exception:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.host:
+        return None
+    if parsed.username or parsed.password:
+        return None
+    return str(parsed)
 
 
 def discover_watch_folder_items(
@@ -51,7 +79,6 @@ def discover_watch_folder_items(
         try:
             safe_path = assert_path_in_jail(file_path, inbox_root)
         except PolicyDeniedError:
-            # Skip any symlink or out-of-jail file silently during discovery
             continue
 
         rel = safe_path.relative_to(inbox_root.resolve()).as_posix()
@@ -99,37 +126,74 @@ def save_quarantine_forensics(
 
 
 def parse_arxiv_atom_xml(xml_bytes: bytes) -> list[dict[str, Any]]:
-    """Parse arXiv Atom API XML into clean bibliographic records."""
-    root = ET.fromstring(xml_bytes)
+    """Parse arXiv Atom API XML via defusedxml and sanitize/score ALL untrusted fields."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return []
+
     records: list[dict[str, Any]] = []
     for entry in root.findall("atom:entry", ATOM_NS):
         raw_id = (entry.findtext("atom:id", default="", namespaces=ATOM_NS) or "").strip()
         arxiv_id = raw_id.rsplit("/", 1)[-1] if "/" in raw_id else raw_id
-        title = " ".join((entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").split())
-        summary = " ".join((entry.findtext("atom:summary", default="", namespaces=ATOM_NS) or "").split())
+        raw_title = " ".join((entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").split())
+        raw_summary = " ".join((entry.findtext("atom:summary", default="", namespaces=ATOM_NS) or "").split())
         published = (entry.findtext("atom:published", default="", namespaces=ATOM_NS) or "").strip()
         year = int(published[:4]) if len(published) >= 4 and published[:4].isdigit() else None
-        authors = [
+        raw_authors = [
             " ".join((a.findtext("atom:name", default="", namespaces=ATOM_NS) or "").split())
             for a in entry.findall("atom:author", ATOM_NS)
         ]
         doi = (entry.findtext("arxiv:doi", default="", namespaces=ATOM_NS) or "").strip() or None
-        pdf_url = None
+
+        stripped_payloads: list[dict[str, str]] = []
+        extra_hidden: list[str] = []
+
+        title, t_flags, t_hid = strip_invisible_unicode(raw_title, location="arxiv:title")
+        summary, s_flags, s_hid = strip_invisible_unicode(raw_summary, location="arxiv:summary")
+        stripped_payloads.extend([*t_flags, *s_flags])
+        extra_hidden.extend([*t_hid, *s_hid])
+
+        clean_authors: list[str] = []
+        for raw_auth in raw_authors:
+            if not raw_auth:
+                continue
+            ca, a_flags, a_hid = strip_invisible_unicode(raw_auth, location="arxiv:author")
+            stripped_payloads.extend(a_flags)
+            extra_hidden.extend(a_hid)
+            if ca.strip():
+                clean_authors.append(ca.strip())
+
+        pdf_url: str | None = None
         for link in entry.findall("atom:link", ATOM_NS):
             if link.attrib.get("title") == "pdf":
-                pdf_url = link.attrib.get("href")
+                pdf_url = _safe_http_url(link.attrib.get("href"))
                 break
+
+        source_uri = _safe_http_url(raw_id) or (f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else None)
+        corpus = f"{title}\n{' '.join(clean_authors)}\n{summary}"
+        risk_score, rules = score_prompt_injection(
+            corpus, stripped_payloads=stripped_payloads, extra_hidden_texts=extra_hidden
+        )
+        tainted = risk_score >= 0.35 or len(stripped_payloads) > 0
+        status = "QUARANTINED" if risk_score >= 0.70 else "PROCESSED"
+
         if title:
             records.append(
                 {
                     "arxiv_id": arxiv_id,
                     "title": title,
-                    "authors": [a for a in authors if a],
+                    "authors": clean_authors,
                     "year": year,
                     "doi": doi,
                     "summary": summary,
                     "pdf_url": pdf_url,
-                    "source_uri": raw_id or f"https://arxiv.org/abs/{arxiv_id}",
+                    "source_uri": source_uri,
+                    "status": status,
+                    "tainted": tainted,
+                    "risk_score": risk_score,
+                    "rules_triggered": rules,
+                    "stripped_payloads": stripped_payloads,
                 }
             )
     return records
@@ -166,47 +230,113 @@ async def fetch_arxiv_record(
     return items[0] if items else None
 
 
+def _build_sanitized_feed_item(
+    *,
+    raw_title: str,
+    raw_link: str,
+    raw_body: str,
+    published: str,
+    prefix: str,
+) -> dict[str, Any]:
+    title_san = parse_html_content(raw_title, location_prefix=f"{prefix}:title") if raw_title else {
+        "clean_text": "",
+        "stripped_payloads": [],
+        "risk_score": 0.0,
+        "rules_triggered": [],
+        "tainted": False,
+        "status": "PROCESSED",
+    }
+    body_san = parse_html_content(raw_body, location_prefix=f"{prefix}:body") if raw_body else {
+        "clean_text": "",
+        "stripped_payloads": [],
+        "risk_score": 0.0,
+        "rules_triggered": [],
+        "tainted": False,
+        "status": "PROCESSED",
+    }
+    clean_title = " ".join(title_san["clean_text"].split())
+    clean_body = body_san["clean_text"]
+    stripped = [*title_san["stripped_payloads"], *body_san["stripped_payloads"]]
+
+    safe_link = _safe_http_url(raw_link)
+    if raw_link and safe_link is None:
+        stripped.append(
+            {
+                "kind": "html_hidden",
+                "location": f"{prefix}:link",
+                "raw_text": raw_link[:300],
+                "rule": "FEED_UNSAFE_URL_SCHEME_STRIPPED",
+            }
+        )
+
+    risk_score, rules = score_prompt_injection(f"{clean_title}\n{clean_body}", stripped_payloads=stripped)
+    risk_score = round(max(risk_score, float(title_san["risk_score"]), float(body_san["risk_score"])), 3)
+    for r in [*title_san["rules_triggered"], *body_san["rules_triggered"]]:
+        if r not in rules:
+            rules.append(r)
+    tainted = bool(title_san["tainted"] or body_san["tainted"] or risk_score >= 0.35 or stripped)
+    status = (
+        "QUARANTINED"
+        if (risk_score >= 0.70 or title_san["status"] == "QUARANTINED" or body_san["status"] == "QUARANTINED")
+        else "PROCESSED"
+    )
+    return {
+        "title": clean_title,
+        "link": safe_link,
+        "published": published,
+        "clean_text": clean_body,
+        "stripped_payloads": stripped,
+        "risk_score": risk_score,
+        "tainted": tainted,
+        "rules_triggered": rules,
+        "status": status,
+    }
+
+
 def parse_rss_or_atom_xml(xml_bytes: bytes) -> list[dict[str, Any]]:
-    """Parse RSS 2.0 or Atom feed XML and sanitize HTML descriptions."""
-    root = ET.fromstring(xml_bytes)
+    """Parse RSS 2.0 or Atom XML via defusedxml, honoring content:encoded and sanitizing every field."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return []
+
     items: list[dict[str, Any]] = []
 
     # RSS 2.0 <channel><item>
     for item in root.findall(".//item"):
         title = (item.findtext("title") or "").strip()
         link = (item.findtext("link") or "").strip()
+        encoded_body = (item.findtext(CONTENT_ENCODED_TAG) or "").strip()
         desc = (item.findtext("description") or "").strip()
+        body_html = encoded_body or desc
         pub = (item.findtext("pubDate") or "").strip()
-        san = parse_html_content(desc, location_prefix="rss:description") if desc else {"clean_text": "", "stripped_payloads": [], "risk_score": 0.0}
         items.append(
-            {
-                "title": title,
-                "link": link,
-                "published": pub,
-                "clean_text": san["clean_text"],
-                "stripped_payloads": san["stripped_payloads"],
-                "risk_score": san["risk_score"],
-            }
+            _build_sanitized_feed_item(
+                raw_title=title,
+                raw_link=link,
+                raw_body=body_html,
+                published=pub,
+                prefix="rss",
+            )
         )
 
     # Atom <entry> fallback
     if not items:
         for entry in root.findall("atom:entry", ATOM_NS):
             title = (entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").strip()
+            content = (entry.findtext("atom:content", default="", namespaces=ATOM_NS) or "").strip()
             summary = (entry.findtext("atom:summary", default="", namespaces=ATOM_NS) or "").strip()
             pub = (entry.findtext("atom:updated", default="", namespaces=ATOM_NS) or "").strip()
             link_el = entry.find("atom:link", ATOM_NS)
             link = link_el.attrib.get("href", "") if link_el is not None else ""
-            san = parse_html_content(summary, location_prefix="atom:summary") if summary else {"clean_text": "", "stripped_payloads": [], "risk_score": 0.0}
             items.append(
-                {
-                    "title": title,
-                    "link": link,
-                    "published": pub,
-                    "clean_text": san["clean_text"],
-                    "stripped_payloads": san["stripped_payloads"],
-                    "risk_score": san["risk_score"],
-                }
+                _build_sanitized_feed_item(
+                    raw_title=title,
+                    raw_link=link,
+                    raw_body=content or summary,
+                    published=pub,
+                    prefix="atom",
+                )
             )
 
     return items
