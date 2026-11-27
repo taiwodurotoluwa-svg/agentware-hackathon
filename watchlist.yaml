@@ -1,0 +1,37 @@
+# LitSentinel Immutable Patrol Watchlist & Hard Budget Ceilings
+# SHA-256 hashed at seq=0 of every patrol run; Tier-2 protected (cannot be edited by agent).
+
+watchlist_name: "Autonomous Agents & Scientific Integrity"
+topics:
+  - "autonomous AI agents"
+  - "prompt injection defense"
+  - "clinical machine learning reproducibility"
+  - "retraction detection"
+  - "literature verification"
+
+feeds:
+  arxiv:
+    enabled: true
+    categories:
+      - "cs.AI"
+      - "cs.CL"
+      - "cs.CR"
+    max_results: 5
+  rss:
+    enabled: false
+    urls: []
+
+allowed_domains:
+  - "export.arxiv.org"
+  - "arxiv.org"
+  - "api.crossref.org"
+  - "api.openalex.org"
+
+budgets:
+  max_items_per_patrol: 25
+  max_steps_per_item: 8
+  max_total_llm_calls: 60
+  max_total_tokens: 150000
+  max_estimated_cost_usd: 0.25
+  max_patrol_duration_sec: 300
+  max_consecutive_tool_errors: 3

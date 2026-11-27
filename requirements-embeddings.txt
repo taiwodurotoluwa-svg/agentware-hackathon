@@ -1,0 +1,2 @@
+# Optional local neural embeddings extra (default retrieval uses zero-download BM25/TF-IDF)
+fastembed>=0.4.0,<1.0.0
