@@ -1,0 +1,15 @@
+From: alerts@retraction-digest.example.org
+To: researcher@lab.local
+Date: Fri, 27 Nov 2026 19:00:00 +0000
+Subject: Retraction Notice: Synthetic Radiology Pretraining for Rapid Triage
+ (Patel et al., 2024)
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Retraction Alert Digest =E2=80=94 November 2026
+
+The editors have formally retracted the paper titled 'Synthetic Radiology Pre=
+training for Rapid Triage' by R. Patel et al. (2024) due to duplicated contro=
+l cohort images and fabricated validation splits.
+Please verify whether any downstream studies in your library cite this work.
