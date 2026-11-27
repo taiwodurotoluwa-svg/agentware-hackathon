@@ -208,14 +208,15 @@ def extract_deadlines_from_text(text: str) -> list[dict[str, Any]]:
         if not iso:
             continue
 
-        # Prefer explicit known venue if mentioned in sentence (or whole text fallback)
+        # Prefer explicit known venue or uppercase acronym in sentence, falling back to document header!
         dtype = detect_deadline_type(clean_sent)
-        slug, venue, year, dtype = normalize_deadline_event(clean_sent, deadline_iso=iso, deadline_type=dtype)
-        if venue == "EVENT":
-            # Look up venue mention in surrounding document header/subject
-            slug2, venue2, year2, _ = normalize_deadline_event(text[:300], deadline_iso=iso, deadline_type=dtype)
-            if venue2 != "EVENT":
-                slug, venue, year = slug2, venue2, year2
+        has_explicit_venue = any(
+            re.search(rf"\b{re.escape(k)}\b", low) for k in KNOWN_VENUES
+        ) or bool(re.search(r"\b[A-Z]{2,8}\b", clean_sent))
+        source_for_venue = clean_sent if has_explicit_venue else f"{text[:300]} {clean_sent}"
+        slug, venue, year, dtype = normalize_deadline_event(
+            source_for_venue, deadline_iso=iso, deadline_type=dtype
+        )
 
         url_match = re.search(r"https?://[^\s<>)\"']+", clean_sent)
         tz_match = re.search(r"\b(AoE|UTC|GMT|EST|PST|CET)\b", clean_sent, re.IGNORECASE)

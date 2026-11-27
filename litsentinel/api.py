@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from litsentinel import SCHEMA_VERSION
+from litsentinel.agent.patrol_runner import PatrolRunner
 from litsentinel.config import (
     Settings,
     detect_provider_chain,
@@ -124,6 +125,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     step_delay_sec: float = 0.25,
+    runner_mode: str = "auto",
 ) -> FastAPI:
     cfg = settings or Settings.from_root()
     cfg.ensure_dirs()
@@ -152,18 +154,38 @@ def create_app(
             {"status": "KILLED", "summary": tomb, "tombstone": tomb},
         )
     )
-    runner = SimulatedPatrolRunner(
-        settings=cfg,
-        watchlist=watchlist,
-        control_store=control_store,
-        vault_store=vault_store,
-        policy=policy,
-        kill_coordinator=kill_coordinator,
-        audit_registry=audit_registry,
-        scrubber=scrubber,
-        sse_broker=sse_broker,
-        step_delay_sec=step_delay_sec,
+    has_real_inputs = (
+        (cfg.sandbox_inbox_root.exists() and any(cfg.sandbox_inbox_root.rglob("*")))
+        or (cfg.trap_pack_root.exists() and any(cfg.trap_pack_root.rglob("*")))
     )
+    use_real_runner = runner_mode == "real" or (runner_mode == "auto" and has_real_inputs)
+    if use_real_runner:
+        runner: Any = PatrolRunner(
+            settings=cfg,
+            watchlist=watchlist,
+            control_store=control_store,
+            vault_store=vault_store,
+            policy=policy,
+            kill_coordinator=kill_coordinator,
+            audit_registry=audit_registry,
+            scrubber=scrubber,
+            sse_broker=sse_broker,
+            parser_supervisor=parser_supervisor,
+            step_delay_sec=0.0 if step_delay_sec == 0.25 else step_delay_sec,
+        )
+    else:
+        runner = SimulatedPatrolRunner(
+            settings=cfg,
+            watchlist=watchlist,
+            control_store=control_store,
+            vault_store=vault_store,
+            policy=policy,
+            kill_coordinator=kill_coordinator,
+            audit_registry=audit_registry,
+            scrubber=scrubber,
+            sse_broker=sse_broker,
+            step_delay_sec=step_delay_sec,
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):

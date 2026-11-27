@@ -38,6 +38,16 @@ class WatchlistConfig:
     sha256: str
     path: Path
 
+    @property
+    def arxiv_queries(self) -> list[str]:
+        raw = self.feeds.get("arxiv_queries")
+        return [str(q) for q in raw] if isinstance(raw, list) else []
+
+    @property
+    def rss_feeds(self) -> list[str]:
+        raw = self.feeds.get("rss_feeds") or self.feeds.get("rss")
+        return [str(u) for u in raw] if isinstance(raw, list) else []
+
 
 @dataclass
 class Settings:
@@ -52,6 +62,10 @@ class Settings:
     retraction_index_path: Path
     live_server_mode: bool = False
     extra_secret_values: list[str] = field(default_factory=list)
+
+    @property
+    def sandbox_inbox_root(self) -> Path:
+        return self.inbox_root
 
     @property
     def control_db_path(self) -> Path:
@@ -111,6 +125,7 @@ class Settings:
         live_server_mode: bool = False,
     ) -> "Settings":
         root = (project_root or Path.cwd()).resolve()
+        env_live = os.getenv("LITSENTINEL_LIVE_SERVER", "").strip().lower() in {"1", "true", "yes"}
         return cls(
             project_root=root,
             vault_root=(vault_root or root / "vault").resolve(),
@@ -121,7 +136,7 @@ class Settings:
             frontend_root=(root / "frontend").resolve(),
             watchlist_path=(root / "watchlist.yaml").resolve(),
             retraction_index_path=(root / "data" / "retraction_index.db").resolve(),
-            live_server_mode=live_server_mode,
+            live_server_mode=live_server_mode or env_live,
         )
 
 
