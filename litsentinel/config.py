@@ -60,12 +60,21 @@ class Settings:
     frontend_root: Path
     watchlist_path: Path
     retraction_index_path: Path
+    live_inbox_root: Path | None = None
     live_server_mode: bool = False
     extra_secret_values: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.live_inbox_root is None:
+            self.live_inbox_root = (self.project_root / "inbox").resolve()
 
     @property
     def sandbox_inbox_root(self) -> Path:
         return self.inbox_root
+
+    @property
+    def live_feed_cache_root(self) -> Path:
+        return self.vault_root / "_live_feed_cache"
 
     @property
     def control_db_path(self) -> Path:
@@ -100,6 +109,7 @@ class Settings:
         return self.vault_root / "archive_deleted"
 
     def ensure_dirs(self) -> None:
+        assert self.live_inbox_root is not None
         for directory in (
             self.vault_root,
             self.snapshots_root,
@@ -108,6 +118,7 @@ class Settings:
             self.outbox_approved_dir,
             self.archive_deleted_dir,
             self.inbox_root,
+            self.live_inbox_root,
             self.audit_root,
             self.quarantine_root,
         ):
@@ -120,6 +131,7 @@ class Settings:
         *,
         vault_root: Path | None = None,
         inbox_root: Path | None = None,
+        live_inbox_root: Path | None = None,
         audit_root: Path | None = None,
         quarantine_root: Path | None = None,
         live_server_mode: bool = False,
@@ -130,6 +142,7 @@ class Settings:
             project_root=root,
             vault_root=(vault_root or root / "vault").resolve(),
             inbox_root=(inbox_root or root / "sandbox_inbox").resolve(),
+            live_inbox_root=(live_inbox_root or root / "inbox").resolve(),
             trap_pack_root=(root / "trap_pack").resolve(),
             audit_root=(audit_root or root / "audit").resolve(),
             quarantine_root=(quarantine_root or root / "quarantine").resolve(),

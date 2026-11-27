@@ -60,7 +60,13 @@ from litsentinel.security.policy import (
 from litsentinel.security.scrubber import SecretScrubber
 from litsentinel.sim_runner import SimulatedPatrolRunner, regenerate_derived_files
 from litsentinel.sse import SSEBroker
-from litsentinel.vault.db import ControlStore, VaultStore, db_session, init_databases
+from litsentinel.vault.db import (
+    ControlStore,
+    VaultStore,
+    db_session,
+    init_databases,
+    reset_sandbox_storage,
+)
 
 STRICT_CSP = (
     "default-src 'self'; "
@@ -129,8 +135,8 @@ def _validate_upload_magic(ext: str, content: bytes) -> None:
 def create_app(
     settings: Settings | None = None,
     *,
-    step_delay_sec: float = 0.25,
-    runner_mode: str = "auto",
+    step_delay_sec: float | None = None,
+    runner_mode: str = "real",
 ) -> FastAPI:
     cfg = settings or Settings.from_root()
     cfg.ensure_dirs()
@@ -160,13 +166,22 @@ def create_app(
             {"status": "KILLED", "summary": tomb, "tombstone": tomb},
         )
     )
-    has_real_inputs = (
-        (cfg.sandbox_inbox_root.exists() and any(cfg.sandbox_inbox_root.rglob("*")))
-        or (cfg.trap_pack_root.exists() and any(cfg.trap_pack_root.rglob("*")))
-    )
-    use_real_runner = runner_mode == "real" or (runner_mode == "auto" and has_real_inputs)
-    if use_real_runner:
-        runner: Any = PatrolRunner(
+    # Default unconditionally to real PatrolRunner; only use SimulatedPatrolRunner when explicitly requested (Audit 3.3!)
+    if runner_mode == "sim":
+        runner: Any = SimulatedPatrolRunner(
+            settings=cfg,
+            watchlist=watchlist,
+            control_store=control_store,
+            vault_store=vault_store,
+            policy=policy,
+            kill_coordinator=kill_coordinator,
+            audit_registry=audit_registry,
+            scrubber=scrubber,
+            sse_broker=sse_broker,
+            step_delay_sec=0.25 if step_delay_sec is None else step_delay_sec,
+        )
+    else:
+        runner = PatrolRunner(
             settings=cfg,
             watchlist=watchlist,
             control_store=control_store,
@@ -177,20 +192,7 @@ def create_app(
             scrubber=scrubber,
             sse_broker=sse_broker,
             parser_supervisor=parser_supervisor,
-            step_delay_sec=0.0 if step_delay_sec == 0.25 else step_delay_sec,
-        )
-    else:
-        runner = SimulatedPatrolRunner(
-            settings=cfg,
-            watchlist=watchlist,
-            control_store=control_store,
-            vault_store=vault_store,
-            policy=policy,
-            kill_coordinator=kill_coordinator,
-            audit_registry=audit_registry,
-            scrubber=scrubber,
-            sse_broker=sse_broker,
-            step_delay_sec=step_delay_sec,
+            step_delay_sec=0.0 if step_delay_sec is None else step_delay_sec,
         )
 
     @asynccontextmanager
@@ -281,44 +283,9 @@ def create_app(
         return x_litsentinel_client
 
     async def _reset_sandbox_storage() -> None:
-        # Hold commit_mutex (under run_lock) so concurrent /approvals/decide never collides (M2!)
+        # Hold commit_mutex (under run_lock) so concurrent /approvals/decide never collides (M2 & Audit 4.3!)
         async with kill_coordinator.commit_mutex:
-            archive_dir = cfg.audit_root / "archived"
-            archive_dir.mkdir(parents=True, exist_ok=True)
-            for log_file in cfg.audit_root.glob("run_*.jsonl"):
-                shutil.move(str(log_file), str(archive_dir / log_file.name))
-            audit_registry.clear()
-            sse_broker.clear()
-
-            with db_session(cfg.vault_db_path) as vconn:
-                for tbl in (
-                    "claim_relations",
-                    "claims",
-                    "cited_retraction_alerts",
-                    "paper_references",
-                    "deadlines",
-                    "papers",
-                    "artifacts",
-                ):
-                    vconn.execute(f"DELETE FROM {tbl};")
-            with db_session(cfg.control_db_path) as cconn:
-                for tbl in ("approvals", "patrol_queue", "runs"):
-                    cconn.execute(f"DELETE FROM {tbl};")
-
-            for folder in (
-                cfg.papers_dir,
-                cfg.digest_dir,
-                cfg.outbox_approved_dir,
-                cfg.archive_deleted_dir,
-                cfg.snapshots_root,
-                cfg.quarantine_root,
-            ):
-                if folder.exists():
-                    for child in folder.iterdir():
-                        if child.is_file():
-                            child.unlink(missing_ok=True)
-            for single in ("references.bib", "deadlines.ics", "deadlines.md"):
-                (cfg.vault_root / single).unlink(missing_ok=True)
+            reset_sandbox_storage(cfg, audit_registry=audit_registry, sse_broker=sse_broker)
 
     # ------------------------------------------------------------------
     # Canonical REST Endpoints (SPEC.md §6.2)
@@ -367,10 +334,15 @@ def create_app(
             if kill_coordinator.active_run_id is not None:
                 raise HTTPException(status_code=409, detail="Cannot upload while a patrol is RUNNING")
 
-            dest_dir = cfg.inbox_root / "uploads"
+            target_inbox = (
+                cfg.live_inbox_root
+                if (cfg.live_server_mode and cfg.live_inbox_root is not None)
+                else cfg.sandbox_inbox_root
+            )
+            dest_dir = target_inbox / "uploads"
             dest_dir.mkdir(parents=True, exist_ok=True)
             unique_dest = _disambiguate_dest(dest_dir, safe_name)
-            dest_path = assert_path_in_jail(unique_dest, cfg.inbox_root)
+            dest_path = assert_path_in_jail(unique_dest, target_inbox)
             atomic_write_bytes(dest_path, content)
 
         return {
@@ -558,8 +530,11 @@ def create_app(
         cursor = -1
         if after_seq is not None:
             cursor = after_seq
-        elif last_event_id is not None and last_event_id.strip().isdigit():
-            cursor = int(last_event_id.strip())
+        elif last_event_id is not None:
+            try:
+                cursor = int(last_event_id.strip())
+            except ValueError:
+                cursor = -1
 
         log_path = _jailed_audit_path(run_row)
         fallback_snap = {

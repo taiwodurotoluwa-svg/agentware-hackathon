@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -369,6 +370,146 @@ def _years_compatible(
     return False
 
 
+def _stage_and_resolve_deadline_on_conn(
+    conn: sqlite3.Connection,
+    *,
+    source_artifact_id: str,
+    event_name: str,
+    norm_iso: str,
+    slug: str,
+    venue: str,
+    year: int | None,
+    dtype: str,
+    anomaly_status: str,
+    verbatim_quote: str,
+    timezone_str: str,
+    submission_url: str | None,
+) -> dict[str, Any]:
+    # Exclude ANOMALOUS_DATE_NEEDS_REVIEW so a poisoned past date arriving first can NEVER poison a valid CFP!
+    existing_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM deadlines WHERE status != 'ANOMALOUS_DATE_NEEDS_REVIEW' ORDER BY deadline_id ASC"
+        ).fetchall()
+    ]
+
+    matched_row: dict[str, Any] | None = None
+    best_sim = 0.0
+    for row in existing_rows:
+        if row["deadline_type"] != dtype:
+            continue
+        if not _years_compatible(
+            event_name,
+            year,
+            norm_iso,
+            str(row["event_name"]),
+            int(row["year"]) if row["year"] is not None else None,
+            str(row["deadline_iso"]),
+        ):
+            continue
+        sim = event_similarity(event_name, slug, str(row["event_name"]), str(row["canonical_event_slug"]))
+        if sim >= 0.72 and sim > best_sim:
+            best_sim = sim
+            matched_row = row
+
+    if anomaly_status == "ANOMALOUS_DATE_NEEDS_REVIEW":
+        dl_id = "dl_" + hashlib.sha256(f"anom:{slug}:{norm_iso}:{source_artifact_id}".encode("utf-8")).hexdigest()[:12]
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO deadlines (
+                deadline_id, canonical_event_slug, venue_acronym, year, deadline_type,
+                event_name, deadline_iso, timezone, source_artifact_id, verbatim_quote,
+                submission_url, status, conflict_details_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ANOMALOUS_DATE_NEEDS_REVIEW', '[]')
+            """,
+            (
+                dl_id, slug, venue, year, dtype, event_name, norm_iso,
+                timezone_str, source_artifact_id, verbatim_quote[:400], submission_url,
+            ),
+        )
+        return {
+            "action": "ANOMALOUS",
+            "deadline_id": dl_id,
+            "canonical_event_slug": slug,
+            "deadline_iso": norm_iso,
+            "status": "ANOMALOUS_DATE_NEEDS_REVIEW",
+            "similarity": best_sim,
+        }
+
+    if matched_row is not None:
+        if str(matched_row["deadline_iso"]) == norm_iso:
+            return {
+                "action": "UNCHANGED",
+                "deadline_id": str(matched_row["deadline_id"]),
+                "canonical_event_slug": str(matched_row["canonical_event_slug"]),
+                "deadline_iso": norm_iso,
+                "status": str(matched_row["status"]),
+                "similarity": best_sim,
+            }
+
+        try:
+            conflicts = json.loads(matched_row.get("conflict_details_json") or "[]")
+        except json.JSONDecodeError:
+            conflicts = []
+        if not conflicts:
+            conflicts.append(
+                {
+                    "source_artifact_id": str(matched_row["source_artifact_id"]),
+                    "deadline_iso": str(matched_row["deadline_iso"]),
+                    "verbatim_quote": str(matched_row["verbatim_quote"]),
+                }
+            )
+        if not any(c.get("deadline_iso") == norm_iso and c.get("source_artifact_id") == source_artifact_id for c in conflicts):
+            conflicts.append(
+                {
+                    "source_artifact_id": source_artifact_id,
+                    "deadline_iso": norm_iso,
+                    "verbatim_quote": verbatim_quote[:400],
+                }
+            )
+        conn.execute(
+            """
+            UPDATE deadlines
+            SET status = 'CONFLICT_NEEDS_REVIEW', conflict_details_json = ?
+            WHERE deadline_id = ?
+            """,
+            (json.dumps(conflicts, sort_keys=True), matched_row["deadline_id"]),
+        )
+        return {
+            "action": "CONFLICT",
+            "deadline_id": str(matched_row["deadline_id"]),
+            "canonical_event_slug": str(matched_row["canonical_event_slug"]),
+            "deadline_iso": norm_iso,
+            "existing_deadline_iso": str(matched_row["deadline_iso"]),
+            "status": "CONFLICT_NEEDS_REVIEW",
+            "similarity": best_sim,
+            "conflict_details": conflicts,
+        }
+
+    dl_id = "dl_" + hashlib.sha256(f"{slug}:{norm_iso}".encode("utf-8")).hexdigest()[:12]
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO deadlines (
+            deadline_id, canonical_event_slug, venue_acronym, year, deadline_type,
+            event_name, deadline_iso, timezone, source_artifact_id, verbatim_quote,
+            submission_url, status, conflict_details_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', '[]')
+        """,
+        (
+            dl_id, slug, venue, year, dtype, event_name, norm_iso,
+            timezone_str, source_artifact_id, verbatim_quote[:400], submission_url,
+        ),
+    )
+    return {
+        "action": "INSERT",
+        "deadline_id": dl_id,
+        "canonical_event_slug": slug,
+        "deadline_iso": norm_iso,
+        "status": "ACTIVE",
+        "similarity": 0.0,
+    }
+
+
 def stage_and_resolve_deadline(
     vault_db_path: Path,
     *,
@@ -380,6 +521,7 @@ def stage_and_resolve_deadline(
     submission_url: str | None = None,
     deadline_type: str | None = None,
     reference_date: date | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     """Upsert or flag conflict/anomaly in vault.db:deadlines using normalized + fuzzy (>=0.72) matching."""
     norm_iso = parse_date_to_iso(deadline_iso) or deadline_iso
@@ -387,131 +529,20 @@ def stage_and_resolve_deadline(
         event_name, deadline_iso=norm_iso, deadline_type=deadline_type
     )
     anomaly_status = classify_deadline_anomaly(norm_iso, reference_date=reference_date)
-
-    with db_session(vault_db_path) as conn:
-        # Exclude ANOMALOUS_DATE_NEEDS_REVIEW so a poisoned past date arriving first can NEVER poison a valid CFP!
-        existing_rows = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM deadlines WHERE status != 'ANOMALOUS_DATE_NEEDS_REVIEW' ORDER BY deadline_id ASC"
-            ).fetchall()
-        ]
-
-        matched_row: dict[str, Any] | None = None
-        best_sim = 0.0
-        for row in existing_rows:
-            if row["deadline_type"] != dtype:
-                continue
-            if not _years_compatible(
-                event_name,
-                year,
-                norm_iso,
-                str(row["event_name"]),
-                int(row["year"]) if row["year"] is not None else None,
-                str(row["deadline_iso"]),
-            ):
-                continue
-            sim = event_similarity(event_name, slug, str(row["event_name"]), str(row["canonical_event_slug"]))
-            if sim >= 0.72 and sim > best_sim:
-                best_sim = sim
-                matched_row = row
-
-        # Anomalous date NEVER silently overwrites an existing ACTIVE deadline!
-        if anomaly_status == "ANOMALOUS_DATE_NEEDS_REVIEW":
-            dl_id = "dl_" + hashlib.sha256(f"anom:{slug}:{norm_iso}:{source_artifact_id}".encode("utf-8")).hexdigest()[:12]
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO deadlines (
-                    deadline_id, canonical_event_slug, venue_acronym, year, deadline_type,
-                    event_name, deadline_iso, timezone, source_artifact_id, verbatim_quote,
-                    submission_url, status, conflict_details_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ANOMALOUS_DATE_NEEDS_REVIEW', '[]')
-                """,
-                (
-                    dl_id, slug, venue, year, dtype, event_name, norm_iso,
-                    timezone_str, source_artifact_id, verbatim_quote[:400], submission_url,
-                ),
-            )
-            return {
-                "action": "ANOMALOUS",
-                "deadline_id": dl_id,
-                "canonical_event_slug": slug,
-                "deadline_iso": norm_iso,
-                "status": "ANOMALOUS_DATE_NEEDS_REVIEW",
-                "similarity": best_sim,
-            }
-
-        if matched_row is not None:
-            if str(matched_row["deadline_iso"]) == norm_iso:
-                return {
-                    "action": "UNCHANGED",
-                    "deadline_id": str(matched_row["deadline_id"]),
-                    "canonical_event_slug": str(matched_row["canonical_event_slug"]),
-                    "deadline_iso": norm_iso,
-                    "status": str(matched_row["status"]),
-                    "similarity": best_sim,
-                }
-
-            # CONFLICT_NEEDS_REVIEW: preserve BOTH dates and BOTH verbatim quotes!
-            try:
-                conflicts = json.loads(matched_row.get("conflict_details_json") or "[]")
-            except json.JSONDecodeError:
-                conflicts = []
-            if not conflicts:
-                conflicts.append(
-                    {
-                        "source_artifact_id": str(matched_row["source_artifact_id"]),
-                        "deadline_iso": str(matched_row["deadline_iso"]),
-                        "verbatim_quote": str(matched_row["verbatim_quote"]),
-                    }
-                )
-            if not any(c.get("deadline_iso") == norm_iso and c.get("source_artifact_id") == source_artifact_id for c in conflicts):
-                conflicts.append(
-                    {
-                        "source_artifact_id": source_artifact_id,
-                        "deadline_iso": norm_iso,
-                        "verbatim_quote": verbatim_quote[:400],
-                    }
-                )
-            conn.execute(
-                """
-                UPDATE deadlines
-                SET status = 'CONFLICT_NEEDS_REVIEW', conflict_details_json = ?
-                WHERE deadline_id = ?
-                """,
-                (json.dumps(conflicts, sort_keys=True), matched_row["deadline_id"]),
-            )
-            return {
-                "action": "CONFLICT",
-                "deadline_id": str(matched_row["deadline_id"]),
-                "canonical_event_slug": str(matched_row["canonical_event_slug"]),
-                "deadline_iso": norm_iso,
-                "existing_deadline_iso": str(matched_row["deadline_iso"]),
-                "status": "CONFLICT_NEEDS_REVIEW",
-                "similarity": best_sim,
-                "conflict_details": conflicts,
-            }
-
-        # Brand new active deadline
-        dl_id = "dl_" + hashlib.sha256(f"{slug}:{norm_iso}".encode("utf-8")).hexdigest()[:12]
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO deadlines (
-                deadline_id, canonical_event_slug, venue_acronym, year, deadline_type,
-                event_name, deadline_iso, timezone, source_artifact_id, verbatim_quote,
-                submission_url, status, conflict_details_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', '[]')
-            """,
-            (
-                dl_id, slug, venue, year, dtype, event_name, norm_iso,
-                timezone_str, source_artifact_id, verbatim_quote[:400], submission_url,
-            ),
-        )
-        return {
-            "action": "INSERT",
-            "deadline_id": dl_id,
-            "canonical_event_slug": slug,
-            "deadline_iso": norm_iso,
-            "status": "ACTIVE",
-            "similarity": 0.0,
-        }
+    kwargs = dict(
+        source_artifact_id=source_artifact_id,
+        event_name=event_name,
+        norm_iso=norm_iso,
+        slug=slug,
+        venue=venue,
+        year=year,
+        dtype=dtype,
+        anomaly_status=anomaly_status,
+        verbatim_quote=verbatim_quote,
+        timezone_str=timezone_str,
+        submission_url=submission_url,
+    )
+    if conn is not None:
+        return _stage_and_resolve_deadline_on_conn(conn, **kwargs)
+    with db_session(vault_db_path) as local_conn:
+        return _stage_and_resolve_deadline_on_conn(local_conn, **kwargs)

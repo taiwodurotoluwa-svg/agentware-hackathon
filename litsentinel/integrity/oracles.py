@@ -204,54 +204,67 @@ def assert_trusted_oracle_verdict(verdict: Any) -> OracleVerdict:
     return verdict
 
 
+def _apply_oracle_retraction_status_on_conn(
+    conn: sqlite3.Connection,
+    paper_id: str,
+    trusted: OracleVerdict,
+) -> bool:
+    norm_doi = normalize_doi(trusted.doi)
+    row = conn.execute(
+        "SELECT retraction_status, verification_confidence FROM papers WHERE paper_id = ?",
+        (paper_id,),
+    ).fetchone()
+    if row is None:
+        return False
+
+    cur_status = str(row["retraction_status"] or "UNKNOWN")
+    cur_conf = str(row["verification_confidence"] or "unverified")
+    cur_rank = RETRACTION_SEVERITY.get(cur_status, 0)
+    new_rank = RETRACTION_SEVERITY.get(trusted.status, 0)
+
+    if new_rank < cur_rank:
+        # Never downgrade confirmed RETRACTED / EXPRESSION_OF_CONCERN / CORRECTION / verified CLEAN!
+        if norm_doi:
+            conn.execute(
+                "UPDATE papers SET doi = COALESCE(NULLIF(doi, ''), ?) WHERE paper_id = ?",
+                (norm_doi, paper_id),
+            )
+        return False
+
+    final_conf = trusted.verification_confidence
+    if new_rank == cur_rank and cur_conf == "verified" and final_conf != "verified":
+        final_conf = "verified"
+
+    cur = conn.execute(
+        """
+        UPDATE papers
+        SET retraction_status = ?, verification_confidence = ?,
+            doi = COALESCE(NULLIF(doi, ''), ?)
+        WHERE paper_id = ?
+        """,
+        (trusted.status, final_conf, norm_doi, paper_id),
+    )
+    return cur.rowcount > 0
+
+
 def apply_oracle_retraction_status(
     vault_db_path: Path,
     paper_id: str,
     verdict: OracleVerdict,
+    *,
+    conn: sqlite3.Connection | None = None,
 ) -> bool:
     """Mutate vault.db:papers.retraction_status strictly from a verified Tier-0 OracleVerdict.
 
     Never downgrades an existing higher-severity status (e.g. RETRACTED -> UNKNOWN/CLEAN) or
     replaces verified confidence with unverified/partial_fallback on transient outages.
+    Supports an optional caller-owned SQLite `conn` for single-transaction atomic commits.
     """
     trusted = assert_trusted_oracle_verdict(verdict)
-    norm_doi = normalize_doi(trusted.doi)
-    with db_session(vault_db_path) as conn:
-        row = conn.execute(
-            "SELECT retraction_status, verification_confidence FROM papers WHERE paper_id = ?",
-            (paper_id,),
-        ).fetchone()
-        if row is None:
-            return False
-
-        cur_status = str(row["retraction_status"] or "UNKNOWN")
-        cur_conf = str(row["verification_confidence"] or "unverified")
-        cur_rank = RETRACTION_SEVERITY.get(cur_status, 0)
-        new_rank = RETRACTION_SEVERITY.get(trusted.status, 0)
-
-        if new_rank < cur_rank:
-            # Never downgrade confirmed RETRACTED / EXPRESSION_OF_CONCERN / CORRECTION / verified CLEAN!
-            if norm_doi:
-                conn.execute(
-                    "UPDATE papers SET doi = COALESCE(NULLIF(doi, ''), ?) WHERE paper_id = ?",
-                    (norm_doi, paper_id),
-                )
-            return False
-
-        final_conf = trusted.verification_confidence
-        if new_rank == cur_rank and cur_conf == "verified" and final_conf != "verified":
-            final_conf = "verified"
-
-        cur = conn.execute(
-            """
-            UPDATE papers
-            SET retraction_status = ?, verification_confidence = ?,
-                doi = COALESCE(NULLIF(doi, ''), ?)
-            WHERE paper_id = ?
-            """,
-            (trusted.status, final_conf, norm_doi, paper_id),
-        )
-        return cur.rowcount > 0
+    if conn is not None:
+        return _apply_oracle_retraction_status_on_conn(conn, paper_id, trusted)
+    with db_session(vault_db_path) as local_conn:
+        return _apply_oracle_retraction_status_on_conn(local_conn, paper_id, trusted)
 
 
 def init_retraction_index(db_path: Path) -> None:

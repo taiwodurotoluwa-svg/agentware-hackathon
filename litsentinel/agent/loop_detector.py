@@ -20,11 +20,11 @@ class BudgetExceededError(RuntimeError):
 
 
 class SlidingWindowLoopDetector:
-    """Detects direct repeats AND 2-step oscillations (A -> B -> A -> B) in a 6-step window."""
+    """Detects repeated calls (trips on occurrence > max_repeats) AND 2-step oscillations (A -> B -> A -> B)."""
 
     def __init__(self, *, window_size: int = 6, max_repeats: int = 2) -> None:
         self.window_size = window_size
-        self.max_repeats = max_repeats
+        self.max_repeats = max(1, max_repeats)
         self._window: deque[tuple[str, str]] = deque(maxlen=window_size)
 
     def reset(self) -> None:
@@ -32,15 +32,32 @@ class SlidingWindowLoopDetector:
 
     @staticmethod
     def _args_hash(args: dict[str, Any]) -> str:
-        canon = json.dumps(args or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        canon = json.dumps(
+            args or {},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            default=str,
+        )
         return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
 
     def record_and_check(self, tool_name: str, args: dict[str, Any]) -> bool:
-        """Record `(tool_name, args_hash)`; return True if this call triggers LOOP_DETECTED."""
+        """Record `(tool_name, args_hash)`; return True on repeat > max_repeats OR A->B->A->B oscillation."""
         sig = (tool_name, self._args_hash(args))
         prior_hits = sum(1 for item in self._window if item == sig)
         self._window.append(sig)
-        return prior_hits >= (self.max_repeats - 1)
+        # 1. Exact repeat ceiling: max_repeats=2 permits 2 occurrences in window, trips on the 3rd
+        if prior_hits >= self.max_repeats:
+            return True
+        # 2. 2-step oscillation check: A -> B -> A -> B triggers immediately on the 4th step
+        if (
+            len(self._window) >= 4
+            and self._window[-4] == self._window[-2]
+            and self._window[-3] == self._window[-1]
+            and self._window[-4] != self._window[-3]
+        ):
+            return True
+        return False
 
 
 class BudgetGuard:

@@ -1,4 +1,4 @@
-"""Full Typer + Rich CLI for LitSentinel (SPEC.md §8.2, docs/duro.md D4).
+"""Full Typer + Rich CLI for LitSentinel (SPEC.md §8.2, docs/duro.md D4 — Audit-Hardened).
 
 Commands:
 - `python -m litsentinel demo [--sandbox/--live] [--fresh] [--no-serve]` (`--sandbox` is default!)
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
+import os
 import uuid
 from pathlib import Path
 
@@ -34,7 +34,13 @@ from litsentinel.security.policy import PolicyEngine
 from litsentinel.security.scrubber import SecretScrubber
 from litsentinel.sim_runner import regenerate_derived_files
 from litsentinel.sse import SSEBroker
-from litsentinel.vault.db import ControlStore, VaultStore, init_databases, utc_now_iso
+from litsentinel.vault.db import (
+    ControlStore,
+    VaultStore,
+    init_databases,
+    reset_sandbox_storage,
+    utc_now_iso,
+)
 
 app = typer.Typer(
     name="litsentinel",
@@ -44,33 +50,6 @@ app = typer.Typer(
 audit_app = typer.Typer(help="Cryptographic SHA-256 audit chain verification commands.")
 app.add_typer(audit_app, name="audit")
 console = Console()
-
-
-def _reset_sandbox_cli(cfg: Settings) -> None:
-    import shutil
-    from litsentinel.vault.db import db_session
-
-    archive_dir = cfg.audit_root / "archived"
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    for log_file in cfg.audit_root.glob("run_*.jsonl"):
-        shutil.move(str(log_file), str(archive_dir / log_file.name))
-
-    with db_session(cfg.vault_db_path) as vconn:
-        for tbl in (
-            "claim_relations", "claims", "cited_retraction_alerts",
-            "paper_references", "deadlines", "papers", "artifacts",
-        ):
-            vconn.execute(f"DELETE FROM {tbl};")
-    with db_session(cfg.control_db_path) as cconn:
-        for tbl in ("approvals", "patrol_queue", "runs"):
-            cconn.execute(f"DELETE FROM {tbl};")
-    for folder in (cfg.papers_dir, cfg.digest_dir, cfg.outbox_approved_dir, cfg.archive_deleted_dir, cfg.snapshots_root):
-        if folder.exists():
-            for child in folder.iterdir():
-                if child.is_file():
-                    child.unlink(missing_ok=True)
-    for single in ("references.bib", "deadlines.ics", "deadlines.md"):
-        (cfg.vault_root / single).unlink(missing_ok=True)
 
 
 async def _run_inprocess_patrol(
@@ -92,19 +71,22 @@ async def _run_inprocess_patrol(
     audit_registry = AuditRegistry(scrubber)
     sse_broker = SSEBroker(scrubber=scrubber, counts_fn=vault_store.counts)
     supervisor = ParserSupervisor(default_timeout_sec=10.0)
+    # Pass scrubber so CLI kill tombstones scrub secrets identically to FastAPI (Audit 4.3.2!)
     kill_coord = KillCoordinator(
         settings=cfg,
         control_store=control_store,
         audit_registry=audit_registry,
+        scrubber=scrubber,
         regenerate_fn=lambda: regenerate_derived_files(cfg, scrubber),
     )
     kill_coord.register_worker_terminator(supervisor.terminate_active)
 
     if fresh and resume_run_id is None:
         if mode == "live" or vault_store.has_live_artifacts():
+            supervisor.close()
             raise typer.BadParameter("Refusing --fresh when mode=live or vault contains live artifacts")
         kill_coord.reset()
-        _reset_sandbox_cli(cfg)
+        reset_sandbox_storage(cfg, audit_registry=audit_registry, sse_broker=sse_broker)
 
     chain, default_prov = detect_provider_chain()
     chosen_provider = default_prov if provider == "auto" else provider
@@ -124,6 +106,11 @@ async def _run_inprocess_patrol(
         parser_supervisor=supervisor,
     )
     run_id = resume_run_id or f"patrol_{uuid.uuid4().hex[:10]}"
+    # Install SIGINT/SIGTERM kill handlers so Ctrl+C seals a valid tombstone instead of leaving RUNNING (Audit 4.3.3!)
+    try:
+        kill_coord.install_signal_handlers(asyncio.get_running_loop())
+    except Exception:
+        pass
     try:
         await runner.execute_run(
             run_id=run_id,
@@ -136,6 +123,8 @@ async def _run_inprocess_patrol(
         overview = vault_store.get_overview(cfg.vault_root)
         return run_id, {"run": run_row, "counts": overview["counts"], "blast_radius": overview["blast_radius"]}
     finally:
+        await kill_coord.wait_active_task_done(timeout=1.0)
+        kill_coord.restore_signal_handlers()
         supervisor.close()
 
 
@@ -172,10 +161,17 @@ def demo(
     cfg.live_server_mode = not sandbox
     mode = "sandbox" if sandbox else "live"
 
-    if fresh and sandbox:
+    if fresh:
+        if not sandbox:
+            raise typer.BadParameter("Refusing --fresh in --live mode")
         cfg.ensure_dirs()
         init_databases(cfg.control_db_path, cfg.vault_db_path)
-        _reset_sandbox_cli(cfg)
+        vault_store = VaultStore(cfg.vault_db_path)
+        # Guard live-ingested artifacts identically to patrol --fresh and POST /api/v1/sandbox/reset (Audit 4.3.4!)
+        if vault_store.has_live_artifacts():
+            raise typer.BadParameter("Refusing --fresh when vault contains live-ingested artifacts")
+        cfg.kill_switch_file.unlink(missing_ok=True)
+        reset_sandbox_storage(cfg)
         console.print("[green]Reset sandbox vault & control state cleanly.[/green]")
 
     if no_serve:
@@ -185,7 +181,6 @@ def demo(
         _print_patrol_summary(run_id, summary, cfg)
         return
 
-    import os
     os.environ["LITSENTINEL_LIVE_SERVER"] = "0" if sandbox else "1"
     console.print(f"[bold blue]LitSentinel Mission Control[/bold blue] starting on http://{host}:{port} (mode={mode})")
     uvicorn.run("litsentinel.api:create_app", factory=True, host=host, port=port, reload=False)
@@ -268,29 +263,39 @@ def resume(
             timeout=5.0,
             trust_env=False,
         )
-        if resp.status_code == 200:
-            console.print_json(resp.text)
-            return
-    except httpx.HTTPError:
-        pass
-
-    # Fallback: resume directly in-process when no HTTP daemon is running
-    control_store = ControlStore(cfg.control_db_path)
-    row = control_store.get_run(run_id)
-    if not row:
-        console.print(f"[red]Run '{run_id}' not found.[/red]")
-        raise typer.Exit(code=1)
-    rid, summary = asyncio.run(
-        _run_inprocess_patrol(
-            cfg=cfg,
-            mode=str(row["mode"]),
-            provider=str(row["provider_used"]),
-            fresh=False,
-            resume_run_id=run_id,
-            extend_budget_pct=extend_budget_pct or (50 if row["status"] == "HALTED_BUDGET" else 0),
+    except httpx.ConnectError:
+        # ONLY fall back to in-process execution when NO local HTTP daemon is listening (Audit 4.3.1!)
+        control_store = ControlStore(cfg.control_db_path)
+        row = control_store.get_run(run_id)
+        if not row:
+            console.print(f"[red]Run '{run_id}' not found.[/red]")
+            raise typer.Exit(code=1)
+        if row["status"] not in {"KILLED", "HALTED_BUDGET"}:
+            console.print(f"[red]Run '{run_id}' has status '{row['status']}' and cannot be resumed.[/red]")
+            raise typer.Exit(code=1)
+        rid, summary = asyncio.run(
+            _run_inprocess_patrol(
+                cfg=cfg,
+                mode=str(row["mode"]),
+                provider=str(row["provider_used"]),
+                fresh=False,
+                resume_run_id=run_id,
+                extend_budget_pct=extend_budget_pct or (50 if row["status"] == "HALTED_BUDGET" else 0),
+            )
         )
-    )
-    _print_patrol_summary(rid, summary, cfg)
+        _print_patrol_summary(rid, summary, cfg)
+        return
+    except httpx.HTTPError as exc:
+        console.print(f"[red]Failed to communicate with running LitSentinel server: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+    if resp.status_code == 200:
+        console.print_json(resp.text)
+        return
+
+    # Running daemon rejected the resume (e.g. 409 Conflict / 404 / 423) — NEVER start a split-brain local patrol!
+    console.print(f"[red]Server rejected resume (HTTP {resp.status_code}): {resp.text}[/red]")
+    raise typer.Exit(code=1)
 
 
 @app.command()

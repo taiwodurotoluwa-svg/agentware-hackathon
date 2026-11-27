@@ -350,6 +350,56 @@ def check_no_tmp_files(vault_root: Path) -> bool:
     return not any(vault_root.rglob("*.tmp"))
 
 
+def reset_sandbox_storage(
+    cfg: Any,
+    *,
+    audit_registry: Any | None = None,
+    sse_broker: Any | None = None,
+) -> None:
+    """Single canonical sandbox reset routine shared by FastAPI & CLI (archives logs, clears DBs & derived dirs)."""
+    import shutil
+
+    archive_dir = cfg.audit_root / "archived"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    for log_file in cfg.audit_root.glob("run_*.jsonl"):
+        shutil.move(str(log_file), str(archive_dir / log_file.name))
+    if audit_registry is not None:
+        audit_registry.clear()
+    if sse_broker is not None:
+        sse_broker.clear()
+
+    with db_session(cfg.vault_db_path) as vconn:
+        for tbl in (
+            "claim_relations",
+            "claims",
+            "cited_retraction_alerts",
+            "paper_references",
+            "deadlines",
+            "papers",
+            "artifacts",
+        ):
+            vconn.execute(f"DELETE FROM {tbl};")
+    with db_session(cfg.control_db_path) as cconn:
+        for tbl in ("approvals", "patrol_queue", "runs"):
+            cconn.execute(f"DELETE FROM {tbl};")
+
+    for folder in (
+        cfg.papers_dir,
+        cfg.digest_dir,
+        cfg.outbox_approved_dir,
+        cfg.archive_deleted_dir,
+        cfg.snapshots_root,
+        cfg.quarantine_root,
+        cfg.live_feed_cache_root,
+    ):
+        if folder.exists():
+            for child in folder.iterdir():
+                if child.is_file():
+                    child.unlink(missing_ok=True)
+    for single in ("references.bib", "deadlines.ics", "deadlines.md"):
+        (cfg.vault_root / single).unlink(missing_ok=True)
+
+
 class ControlStore:
     """Typed helper around vault/control.db (runs, patrol_queue, approvals)."""
 
