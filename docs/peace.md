@@ -39,20 +39,21 @@
 ## Milestones & Acceptance Checklists
 
 ### [ ] P1 — "Swiss Forensic Daylight" Design System, Kinetic Primitives & Safe Shell (`feat/p1-daylight-security-shell`, H0–H8)
-- [ ] `frontend/index.html` semantic shell (4 clean top-level tabs + top `2px` progress rail) + `frontend/fonts/` self-hosted `.woff2` subsets + `frontend/css/styles.css` Light-Mode-Only design tokens (including WCAG-AA pill `-ink` tokens), dual easing curves (`--ease-out`/`--ease-spring`), hairline keylines, `color-mix` pastel washes, beveled squircles, `.btn-pill` wipe+arrow-loop, `inert`-safe CSS Grid accordion utility, pure-CSS dot-grid, and `prefers-reduced-motion`.
-- [ ] `js/dom.js`: safe `el(tag, props, children)` helper (strictly rejects `on*`, `style`, `srcdoc`, `innerHTML`) + `safeUrl(u)` + crisp inline Lucide SVG icon helper.
+- [ ] `frontend/index.html` semantic shell (4 clean top-level tabs + top `2px` progress rail) + `frontend/fonts/` self-hosted `.woff2` subsets + `frontend/css/styles.css` Light-Mode-First design tokens (WCAG-AA pill `-ink` tokens + optional `--bg-obsidian` accent surface), dual easing curves (`--ease-out`/`--ease-spring`), hairline keylines, `color-mix` pastel washes, beveled squircles, `.btn-pill` wipe+arrow-loop, `inert`-safe CSS Grid accordion utility, pure-CSS dot-grid, and `prefers-reduced-motion`.
+- [ ] `js/dom.js`: safe `el(tag, props, children)` helper (strictly rejects `on*`, `style`, `srcdoc`, `innerHTML`) + `safeUrl(u)` + crisp inline Lucide SVG icon helper built strictly with **`document.createElementNS('http://www.w3.org/2000/svg', ...)`** *(note: `document.createElement('svg')` won't render, and never use `innerHTML`!)*.
 - [ ] `js/store.js`: ~60-line central reactive Pub/Sub store with `requestAnimationFrame` batching.
-- [ ] `js/api.js`: typed REST client using **relative `/api/v1/...` paths** for all §6.2 endpoints (automatically attaches `X-LitSentinel-Client: ui` + `Content-Type: application/json`, sends `{}` on bodyless POSTs, cleanly surfaces `409 Conflict` / `423 Locked`).
+- [ ] `js/api.js`: typed REST client using **relative `/api/v1/...` paths** for all §6.2 endpoints (automatically attaches `X-LitSentinel-Client: ui` + `Content-Type: application/json`, sends `{}` on bodyless POSTs, supports multipart `/inbox/upload`, cleanly surfaces `409 Conflict` / `423 Locked`).
 - [ ] `js/sse.js`: resilient `EventSource` client using relative `/api/v1/runs/{run_id}/stream` + `after_seq`, handling all 6 SSE events (`snapshot`, `stage`, `audit`, `budget`, `vault_updated`, `terminal`), immediately calling `es.close()` on `terminal`, and gracefully falling back to REST polling.
-- [ ] Sticky **Mission Command Bar**: `LitSentinel` wordmark, animated Agent State Pill with cycling stage squircle, Active Provider Badge (`Gemini`/`Groq`/`Ollama`/`Deterministic-Offline`), Mode Selector (`Sandbox`/`Trap Pack`/`Live`), `Reset Sandbox`, `.btn-pill` **`Run Patrol →`** CTA, and unmistakable tactile **Two-Mode EMERGENCY KILL SWITCH** (`Halt (Keep Checkpoints)` vs `Kill & Rollback Run`). *(Do NOT add the Sound Equalizer button in P1 — add only in P6 if `motion.js` ships.)*
+- [ ] Sticky **Mission Command Bar**: `LitSentinel` wordmark, animated Agent State Pill with cycling stage squircle, Active Provider Badge (`Gemini`/`Groq`/`Ollama`/`Deterministic-Offline`), Mode Selector (`Sandbox`/`Trap Pack`/`Live`), **Policy & Watchlist Inspector** drawer toggle (`GET /api/v1/policy`, *"Locked During Patrol — Tier-2 Protected"*), `Reset Sandbox`, `.btn-pill` **`Run Patrol →`** CTA, and unmistakable tactile **Two-Mode EMERGENCY KILL SWITCH** with global **`Alt+Shift+K`** keyboard chord (`<kbd>Alt+Shift+K</kbd>` hint inside button, wired in `main.js`). *(Do NOT add the Sound Equalizer button in P1 — add only in P6 if `motion.js` ships.)*
 - [ ] **Verify:** Boots cleanly on both `localhost:8000` and `127.0.0.1:8000` with 0 console/CSP errors; Light-Mode contrast passes WCAG AA.
 
 ### [ ] P2 — Live Patrol Telemetry Connected to D1 Server (`feat/p2-live-sse-mission`, H8–H18 — **H12 Live Sync!**)
 - [ ] **H12 Sync:** Connect directly to DuroT's live D1 FastAPI/SSE server (no static JSON mock cliff!).
 - [ ] Top `2px` live progress rail (`--progress`) + animated 7-node **State-Machine Pipeline Rail** (`POLL → SANITIZE → REACT → RETRACTION RADAR → VERIFY → COMMIT → DIGEST`) lighting up live on SSE `stage` events.
 - [ ] Live SVG/CSS **Budget & Circuit-Breaker Gauges** (Steps, Tokens, Cost, Wall-Clock, Items Processed vs. Quarantined) using CSSOM `el.style.setProperty('--pct', ...)` and tabular numerals.
+- [ ] Compact **Live Drag-and-Drop Judge Inbox** inside Mission Control (`POST /api/v1/inbox/upload` accepting novel `.pdf`, `.eml`, `.html`, `.txt` `<=20 MB`) so judges can test arbitrary files straight from the browser!
 - [ ] Real-time filterable **Patrol Activity Stream** (`All`, `Tools`, `Security`, `Integrity`, `Vault Writes`) strictly capped at **200 DOM nodes** with incremental `seq` appends and directional row-fill hover wipes (no full re-render flicker).
-- [ ] Silky slide-over **Event Forensics Drawer** on card click (policy tier badge `0/1/2`, redacted inputs, decision rationale, latency, `prev_hash → entry_hash`).
+- [ ] Silky slide-over **Event Forensics Drawer** on card click (policy tier badge `0/1/2`, redacted inputs, decision rationale, latency, `prev_hash → entry_hash`) + read-only **Policy & Watchlist Drawer** (`GET /api/v1/policy`).
 - [ ] Auto-attach on browser refresh via `GET /api/v1/health` (`active_run_id`) + SSE `after_seq` replay.
 - [ ] **Verify:** Streams live D1 SSE smoothly at 60fps; refreshing mid-patrol restores state cleanly with 0 CSP/CORS errors.
 
@@ -66,7 +67,7 @@
 
 ### [ ] P4 — Interactive Living Vault Workbench (`feat/p4-living-vault-safe`, H30–H42 — **H36–H42 Full Live Cutover!**)
 - [ ] 4 seamless light-mode sub-tabs (`js/vault.js`) backed by `GET /api/v1/vault/overview` & `/digest/latest`:
-  1. **Integrity Radar (Hero Sub-Tab):** High-visibility Retraction & **Retroactive Zombie-Citation** crimson alert cards (tactile hover lift + sheen + `RETROACTIVE CATCH` sticker + cited DOI + oracle source) and **`inert`-safe CSS Grid smooth-accordion** Contradiction sub-cards showing verified `Newsreader` serif verbatim quotes & page chips. *(3D Flip Cards deferred cleanly to P6 stretch.)*
+  1. **Integrity Radar (Hero Sub-Tab):** High-visibility Retraction & **Retroactive Zombie-Citation** crimson alert cards (tactile hover lift + sheen + `RETROACTIVE CATCH` sticker + cited DOI + oracle source + **Blast Radius** strip showing contaminated vault papers & affected verified claims!) and **`inert`-safe CSS Grid smooth-accordion** Contradiction sub-cards showing verified `Newsreader` serif verbatim quotes & page chips. *(3D Flip Cards deferred cleanly to P6 stretch.)*
   2. **Live `references.bib` Viewer:** Pure-JS DOM `<span>` tokenizer (`textContent` only!) highlighting BibTeX keys, fields, and `% [WARNING: ...]` comments + one-click **Copy** & **Download `.bib`** (`/vault/export/bibtex`).
   3. **Deadlines & Conflict Resolver:** Chronological deadline cards + **Download `.ics`** (`/vault/export/ics`) + unmistakable side-by-side source comparison whenever `CONFLICT_NEEDS_REVIEW` triggers (all links through `safeUrl()`).
   4. **Structured Morning Digest Reader:** Print-grade light editorial layout rendered strictly from structured JSON (`GET /api/v1/vault/digest/latest`, zero HTML Markdown parsing!) + **Download `.md`**.
@@ -74,8 +75,8 @@
 
 ### [ ] P5 — Scoped Audit Replay Scrubber & Kill Tombstone UX (`feat/p5-replay-tombstone`, H42–H56)
 - [ ] **Time-Travel Audit Replay Scrubber (`js/replay.js`):** Run selector + draggable step slider (`Step 0..N`) reconstructing the **Audit Log, Pipeline Rail, Budget Gauges, and Forensics Drawer** deterministically from `audit/run_*.jsonl`'s `stage` and `budget_snapshot` fields *(optional stretch: `Play/Pause` timer)*.
-- [ ] Live **SHA-256 Chain Integrity Badge** + working **`Verify Chain`** button (`GET /api/v1/runs/{id}/audit/verify` → `✓ N/N Links Verified`).
-- [ ] **Cryptographic Tombstone Receipt Banner:** Appears immediately when Kill Switch fires (`Halted in 41ms · Parser Worker Terminated · SQLite integrity_check: OK · 0 Partial Files · Audit Chain Valid`) with one-click **`Reset & Resume`** control.
+- [ ] Live **SHA-256 Chain Integrity Badge** + working **`Verify Chain`** button (`GET /api/v1/runs/{id}/audit/verify` → `✓ N/N Links Verified`) + interactive **`Test 1-Byte Tamper`** proof button (`?simulate_tamper_seq=7` showing read-only hash diff & `cascading_invalid_count`!).
+- [ ] **Cryptographic Tombstone Receipt Banner:** Appears immediately when Kill Switch fires (`Halted in 41ms · Parser Worker Terminated · SQLite integrity_check: OK · Vault Restored: BIT-FOR-BIT IDENTICAL (sha256:9f4a…) · Audit Chain Valid`) with one-click **`Reset & Resume`** (cleanly chaining idempotent `/kill/reset` → `/resume`).
 - [ ] **Verify:** Full live patrol → Kill Switch → Tombstone Banner → Reset & Resume → Replay Scrubber works seamlessly E2E.
 
 ### [ ] P6 — Frontend XSS Red-Team, Kinetic Polish (`motion.js`) & Demo Prep (`feat/p6-xss-redteam-polish`, H56–H72)
