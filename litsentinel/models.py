@@ -108,10 +108,6 @@ class KillTombstoneResponse(BaseModel):
     audit_entries: int = 0
 
 
-class KillResetRequest(BaseModel):
-    pass
-
-
 class KillResetResponse(BaseModel):
     kill_latched: bool = False
 

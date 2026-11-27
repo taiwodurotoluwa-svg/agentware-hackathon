@@ -10,19 +10,27 @@ from urllib.parse import quote, quote_plus
 
 SECRET_ENV_HINTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "AUTH", "CREDENTIAL")
 
-TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
-    re.compile(r"\bgsk_[0-9A-Za-z]{20,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"),
+# Explicit (pattern, replacement) pairs using lookarounds instead of \b so '_' prefixes
+# and trailing '-' characters never bypass redaction.
+TOKEN_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_\-]{20,}(?![A-Za-z0-9_\-])"), "[REDACTED_SECRET]"),
+    (re.compile(r"(?<![A-Za-z0-9])gsk_[0-9A-Za-z]{20,}(?![A-Za-z0-9])"), "[REDACTED_SECRET]"),
+    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{20,}(?![A-Za-z0-9_\-])"), "[REDACTED_SECRET]"),
+    (re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"), "[REDACTED_SECRET]"),
+    (re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"), "[REDACTED_SECRET]"),
+    (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"), "[REDACTED_SECRET]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"), r"\1[REDACTED_SECRET]"),
 )
+
+_PCT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
+
+
+def _lowercase_percent_escapes(encoded: str) -> str:
+    return _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), encoded)
 
 
 class SecretScrubber:
-    """Scrubs known token regexes plus exact, base64, and URL-encoded loaded env secrets."""
+    """Scrubs known token regexes plus exact, base64, and upper/lowercase URL-encoded env secrets."""
 
     def __init__(self, extra_secrets: list[str] | None = None) -> None:
         self._literals: list[str] = []
@@ -50,10 +58,13 @@ class SecretScrubber:
             variants.add(b64_std.rstrip("="))
             variants.add(b64_url)
             variants.add(b64_url.rstrip("="))
-            variants.add(quote(secret, safe=""))
-            variants.add(quote_plus(secret))
+            q_strict = quote(secret, safe="")
+            q_plus = quote_plus(secret)
+            variants.add(q_strict)
+            variants.add(_lowercase_percent_escapes(q_strict))
+            variants.add(q_plus)
+            variants.add(_lowercase_percent_escapes(q_plus))
 
-        # Longest first so partial encodings don't mask full secret matches
         self._literals = sorted((v for v in variants if len(v) >= 12), key=len, reverse=True)
 
     def scrub_text(self, text: str) -> str:
@@ -63,18 +74,15 @@ class SecretScrubber:
         for literal in self._literals:
             if literal in cleaned:
                 cleaned = cleaned.replace(literal, "[REDACTED_SECRET]")
-        for pattern in TOKEN_PATTERNS:
-            if pattern.pattern.startswith("(?i)(Bearer"):
-                cleaned = pattern.sub(r"\1[REDACTED_SECRET]", cleaned)
-            else:
-                cleaned = pattern.sub("[REDACTED_SECRET]", cleaned)
+        for pattern, replacement in TOKEN_RULES:
+            cleaned = pattern.sub(replacement, cleaned)
         return cleaned
 
     def scrub_obj(self, obj: Any) -> Any:
         if isinstance(obj, str):
             return self.scrub_text(obj)
         if isinstance(obj, dict):
-            return {str(k): self.scrub_obj(v) for k, v in obj.items()}
+            return {self.scrub_text(str(k)): self.scrub_obj(v) for k, v in obj.items()}
         if isinstance(obj, list):
             return [self.scrub_obj(v) for v in obj]
         if isinstance(obj, tuple):

@@ -129,7 +129,8 @@ def load_watchlist(path: Path) -> WatchlistConfig:
     """Load watchlist.yaml and return its normalized SHA-256 digest."""
     if path.exists():
         raw_bytes = path.read_bytes()
-        data = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
+        parsed = yaml.safe_load(raw_bytes.decode("utf-8"))
+        data = parsed if isinstance(parsed, dict) else {}
     else:
         data = {}
         raw_bytes = b""

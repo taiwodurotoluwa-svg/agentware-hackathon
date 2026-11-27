@@ -1,4 +1,4 @@
-"""Canonical FastAPI REST + SSE server for LitSentinel (SPEC.md §6.2–§6.3)."""
+"""Canonical FastAPI REST + SSE server for LitSentinel (SPEC.md §6.2–§6.3, audit-hardened)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import uuid
+from contextlib import asynccontextmanager
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from litsentinel import SCHEMA_VERSION
 from litsentinel.config import (
@@ -37,13 +39,23 @@ from litsentinel.models import (
     ResumeResponse,
     RunsListResponse,
 )
-from litsentinel.security.audit import AuditChain, read_audit_entries, verify_audit_log
-from litsentinel.security.kill import KillCoordinator
-from litsentinel.security.policy import PolicyDeniedError, PolicyEngine, assert_path_in_jail
+from litsentinel.security.audit import AuditRegistry, read_audit_entries, verify_audit_log
+from litsentinel.security.kill import (
+    KillCoordinator,
+    KillTargetConflictError,
+    KillTargetNotFoundError,
+)
+from litsentinel.security.policy import (
+    WINDOWS_RESERVED_NAMES,
+    PolicyDeniedError,
+    PolicyEngine,
+    assert_path_in_jail,
+    sanitize_citekey,
+)
 from litsentinel.security.scrubber import SecretScrubber
 from litsentinel.sim_runner import SimulatedPatrolRunner, atomic_write_text, regenerate_derived_files
 from litsentinel.sse import SSEBroker
-from litsentinel.vault.db import ControlStore, VaultStore, connect_sqlite, init_databases, utc_now_iso
+from litsentinel.vault.db import ControlStore, VaultStore, db_session, init_databases
 
 STRICT_CSP = (
     "default-src 'self'; "
@@ -71,22 +83,40 @@ SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 
 def _sanitize_upload_filename(raw_name: str) -> str:
+    """Sanitize uploaded filename and guard against Windows reserved device names (M7)."""
     base = Path(raw_name or "upload.txt").name
     cleaned = SAFE_FILENAME_RE.sub("_", base).strip("._")
     if not cleaned:
         cleaned = "upload.txt"
-    return cleaned[:100]
+    p = Path(cleaned)
+    stem = p.stem or "upload"
+    ext = p.suffix.lower()
+    if stem.lower() in WINDOWS_RESERVED_NAMES:
+        stem = f"file_{stem}"
+    return f"{stem[:84]}{ext}"
+
+
+def _disambiguate_dest(dest_dir: Path, filename: str) -> Path:
+    """Avoid silently overwriting existing uploaded files (M7)."""
+    candidate = dest_dir / filename
+    if not candidate.exists():
+        return candidate
+    p = Path(filename)
+    return dest_dir / f"{p.stem}_{uuid.uuid4().hex[:6]}{p.suffix}"
+
+
+def _strip_crlf(text: str) -> str:
+    return (text or "").replace("\r", " ").replace("\n", " ").strip()
 
 
 def _validate_upload_magic(ext: str, content: bytes) -> None:
     if ext == ".pdf" and not content.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="Invalid PDF header (missing %PDF- magic bytes)")
-    if ext in {".txt", ".vtt", ".srt", ".json", ".html", ".htm", ".eml"}:
+    if ext in {".txt", ".vtt", ".srt", ".json", ".html", ".htm"}:
         try:
             content[:4096].decode("utf-8", errors="strict")
         except UnicodeDecodeError:
-            if ext != ".eml":
-                raise HTTPException(status_code=400, detail=f"File with extension {ext} must be valid UTF-8")
+            raise HTTPException(status_code=400, detail=f"File with extension {ext} must be valid UTF-8")
 
 
 def create_app(
@@ -102,11 +132,14 @@ def create_app(
     scrubber = SecretScrubber(cfg.extra_secret_values)
     policy = PolicyEngine(watchlist)
     control_store = ControlStore(cfg.control_db_path)
+    control_store.reconcile_crashed_runs()  # Reconcile orphaned RUNNING rows on startup
     vault_store = VaultStore(cfg.vault_db_path)
-    sse_broker = SSEBroker(heartbeat_sec=15.0)
+    audit_registry = AuditRegistry(scrubber)
+    sse_broker = SSEBroker(scrubber=scrubber, counts_fn=vault_store.counts, heartbeat_sec=15.0)
     kill_coordinator = KillCoordinator(
         settings=cfg,
         control_store=control_store,
+        audit_registry=audit_registry,
         regenerate_fn=lambda: regenerate_derived_files(cfg, scrubber),
     )
     kill_coordinator.register_terminal_callback(
@@ -123,22 +156,33 @@ def create_app(
         vault_store=vault_store,
         policy=policy,
         kill_coordinator=kill_coordinator,
+        audit_registry=audit_registry,
         scrubber=scrubber,
         sse_broker=sse_broker,
         step_delay_sec=step_delay_sec,
     )
 
-    app = FastAPI(title="LitSentinel Mission Control API", version=SCHEMA_VERSION)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            kill_coordinator.install_signal_handlers(asyncio.get_running_loop())
+        except Exception:
+            pass
+        yield
+
+    app = FastAPI(title="LitSentinel Mission Control API", version=SCHEMA_VERSION, lifespan=lifespan)
     app.state.settings = cfg
     app.state.watchlist = watchlist
     app.state.scrubber = scrubber
     app.state.policy = policy
     app.state.control_store = control_store
     app.state.vault_store = vault_store
+    app.state.audit_registry = audit_registry
     app.state.sse_broker = sse_broker
     app.state.kill_coordinator = kill_coordinator
     app.state.runner = runner
     app.state.run_lock = asyncio.Lock()
+    app.state.background_tasks: set[asyncio.Task[Any]] = set()
 
     app.add_middleware(
         CORSMiddleware,
@@ -155,6 +199,11 @@ def create_app(
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
+
+    @app.exception_handler(StarletteHTTPException)
+    async def scrubbed_http_exception_handler(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        detail = scrubber.scrub_obj(exc.detail)
+        return JSONResponse(status_code=exc.status_code, content={"detail": detail})
 
     @app.exception_handler(Exception)
     async def scrubbed_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
@@ -189,14 +238,13 @@ def create_app(
         return x_litsentinel_client
 
     def _reset_sandbox_storage() -> None:
-        # Archive existing audit logs cleanly rather than destroying history
         archive_dir = cfg.audit_root / "archived"
         archive_dir.mkdir(parents=True, exist_ok=True)
         for log_file in cfg.audit_root.glob("run_*.jsonl"):
             shutil.move(str(log_file), str(archive_dir / log_file.name))
+        audit_registry.clear()
 
-        # Clear domain tables in vault.db & operational rows in control.db safely via SQL (Windows-safe)
-        with connect_sqlite(cfg.vault_db_path) as vconn:
+        with db_session(cfg.vault_db_path) as vconn:
             for tbl in (
                 "claim_relations",
                 "claims",
@@ -207,11 +255,17 @@ def create_app(
                 "artifacts",
             ):
                 vconn.execute(f"DELETE FROM {tbl};")
-        with connect_sqlite(cfg.control_db_path) as cconn:
+        with db_session(cfg.control_db_path) as cconn:
             for tbl in ("approvals", "patrol_queue", "runs"):
                 cconn.execute(f"DELETE FROM {tbl};")
 
-        for folder in (cfg.papers_dir, cfg.digest_dir, cfg.outbox_approved_dir, cfg.archive_deleted_dir, cfg.snapshots_root):
+        for folder in (
+            cfg.papers_dir,
+            cfg.digest_dir,
+            cfg.outbox_approved_dir,
+            cfg.archive_deleted_dir,
+            cfg.snapshots_root,
+        ):
             if folder.exists():
                 for child in folder.iterdir():
                     if child.is_file():
@@ -266,11 +320,12 @@ def create_app(
         _validate_upload_magic(ext, content)
         dest_dir = cfg.inbox_root / "uploads"
         dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = assert_path_in_jail(dest_dir / safe_name, cfg.inbox_root)
+        unique_dest = _disambiguate_dest(dest_dir, safe_name)
+        dest_path = assert_path_in_jail(unique_dest, cfg.inbox_root)
         dest_path.write_bytes(content)
 
         return {
-            "queued_filename": safe_name,
+            "queued_filename": dest_path.name,
             "size_bytes": len(content),
             "modality": ALLOWED_UPLOAD_EXTS[ext],
         }
@@ -293,8 +348,11 @@ def create_app(
                 )
 
             if payload.fresh:
-                if payload.mode == "live" or cfg.live_server_mode:
-                    raise HTTPException(status_code=409, detail="Cannot use fresh=true in live mode")
+                if payload.mode == "live" or cfg.live_server_mode or vault_store.has_live_artifacts():
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Cannot use fresh=true in live mode or when vault holds live-ingested artifacts",
+                    )
                 _reset_sandbox_storage()
 
             chain, default_provider = detect_provider_chain()
@@ -303,16 +361,20 @@ def create_app(
                 chosen_provider = "deterministic-offline"
 
             run_id = f"patrol_{uuid.uuid4().hex[:10]}"
-            asyncio.create_task(
+            ready_event = asyncio.Event()
+            task = asyncio.create_task(
                 runner.execute_run(
                     run_id=run_id,
                     mode=payload.mode,
                     provider_used=chosen_provider,
                     resuming=False,
+                    ready_event=ready_event,
                 )
             )
-            # Yield briefly so run row is inserted before returning 200
-            await asyncio.sleep(0.02)
+            app.state.background_tasks.add(task)
+            task.add_done_callback(app.state.background_tasks.discard)
+            # Wait deterministically until run row + queue + attach_run are live (zero sleep race, C8!)
+            await ready_event.wait()
             return PatrolStartResponse(run_id=run_id, status="RUNNING")
 
     @app.post("/api/v1/kill", response_model=KillTombstoneResponse)
@@ -321,12 +383,17 @@ def create_app(
         client: str = Depends(require_json_csrf),
     ) -> KillTombstoneResponse:
         surface = "cli" if client == "cli" else "ui"
-        return await kill_coordinator.trigger_kill(
-            run_id=payload.run_id,
-            mode=payload.mode,
-            reason=payload.reason,
-            surface=surface,
-        )
+        try:
+            return await kill_coordinator.trigger_kill(
+                run_id=payload.run_id,
+                mode=payload.mode,
+                reason=payload.reason,
+                surface=surface,
+            )
+        except KillTargetNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except KillTargetConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/v1/kill/reset", response_model=KillResetResponse)
     async def kill_reset(
@@ -371,16 +438,20 @@ def create_app(
                 if (payload is not None and payload.extend_budget_pct is not None)
                 else (50 if run_row["status"] == "HALTED_BUDGET" else 0)
             )
-            asyncio.create_task(
+            ready_event = asyncio.Event()
+            task = asyncio.create_task(
                 runner.execute_run(
                     run_id=run_id,
                     mode=run_row["mode"],
                     provider_used=run_row["provider_used"],
                     resuming=True,
                     extend_budget_pct=extend_pct,
+                    ready_event=ready_event,
                 )
             )
-            await asyncio.sleep(0.02)
+            app.state.background_tasks.add(task)
+            task.add_done_callback(app.state.background_tasks.discard)
+            await ready_event.wait()
             return ResumeResponse(run_id=run_id, status="RUNNING", remaining_items=len(pending))
 
     @app.get("/api/v1/runs", response_model=RunsListResponse)
@@ -389,7 +460,7 @@ def create_app(
         offset: int = Query(default=0, ge=0),
     ) -> RunsListResponse:
         runs, total = control_store.list_runs(limit=limit, offset=offset)
-        return RunsListResponse(runs=runs, total=total)
+        return RunsListResponse(runs=scrubber.scrub_obj(runs), total=total)
 
     @app.get("/api/v1/runs/{run_id}/audit")
     async def get_run_audit(run_id: str) -> list[dict[str, Any]]:
@@ -397,7 +468,7 @@ def create_app(
         if not run_row:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
         log_path = cfg.project_root / run_row["audit_log_path"]
-        return read_audit_entries(log_path)
+        return scrubber.scrub_obj(read_audit_entries(log_path))
 
     @app.get("/api/v1/runs/{run_id}/audit/verify", response_model=AuditVerifyResponse)
     async def verify_run_audit(
@@ -452,18 +523,18 @@ def create_app(
 
     @app.get("/api/v1/quarantine")
     async def list_quarantine() -> list[dict[str, Any]]:
-        return vault_store.list_quarantined()
+        return scrubber.scrub_obj(vault_store.list_quarantined())
 
     @app.get("/api/v1/quarantine/{artifact_id}")
     async def get_quarantine_detail(artifact_id: str) -> dict[str, Any]:
         detail = vault_store.get_quarantine_detail(artifact_id)
         if not detail:
             raise HTTPException(status_code=404, detail=f"Artifact '{artifact_id}' not found")
-        return detail
+        return scrubber.scrub_obj(detail)
 
     @app.get("/api/v1/vault/overview")
     async def get_vault_overview() -> dict[str, Any]:
-        return vault_store.get_overview(cfg.vault_root)
+        return scrubber.scrub_obj(vault_store.get_overview(cfg.vault_root))
 
     @app.get("/api/v1/vault/digest/latest")
     async def get_latest_digest() -> dict[str, Any]:
@@ -481,7 +552,7 @@ def create_app(
                 "cost_summary": {"estimated_cost_usd": 0.0},
                 "raw_markdown": "",
             }
-        return json.loads(digest_json.read_text(encoding="utf-8"))
+        return scrubber.scrub_obj(json.loads(digest_json.read_text(encoding="utf-8")))
 
     @app.get("/api/v1/vault/export/{target}")
     async def export_vault_file(target: str) -> Any:
@@ -499,16 +570,11 @@ def create_app(
                 media_type=media_type,
                 headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
             )
-        return FileResponse(
-            path=file_path,
-            media_type=media_type,
-            filename=download_name,
-            headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
-        )
+        return FileResponse(path=file_path, media_type=media_type, filename=download_name)
 
     @app.get("/api/v1/approvals")
     async def list_approvals() -> list[dict[str, Any]]:
-        return control_store.list_approvals()
+        return scrubber.scrub_obj(control_store.list_approvals())
 
     @app.post("/api/v1/approvals/{approval_id}/decide")
     async def decide_approval(
@@ -516,85 +582,113 @@ def create_app(
         payload: ApprovalDecideRequest,
         _client: str = Depends(require_json_csrf),
     ) -> dict[str, Any]:
-        appr = control_store.get_approval(approval_id)
-        if not appr:
-            raise HTTPException(status_code=404, detail=f"Approval '{approval_id}' not found")
-        if appr["status"] != "PENDING":
-            raise HTTPException(status_code=409, detail=f"Approval '{approval_id}' already decided ({appr['status']})")
-
-        exec_status = "NONE"
-        exec_path_rel: str | None = None
-
-        if payload.decision == "APPROVE":
-            tool_name = appr["tool_name"]
-            if tool_name == "send_external_email":
-                msg = EmailMessage()
-                appr_payload = appr.get("payload") or {}
-                msg["From"] = "litsentinel-outbox@localhost"
-                msg["To"] = str(appr_payload.get("to", "recipient@example.org"))
-                msg["Subject"] = str(appr_payload.get("subject", "LitSentinel Approved Outbox Message"))
-                msg.set_content(scrubber.scrub_text(str(appr_payload.get("body", ""))))
-                out_file = assert_path_in_jail(
-                    cfg.outbox_approved_dir / f"{approval_id}.eml", cfg.vault_root
+        # Guard vault mutations and concurrent decisions behind commit_mutex (C6!)
+        async with kill_coordinator.commit_mutex:
+            appr = control_store.get_approval(approval_id)
+            if not appr:
+                raise HTTPException(status_code=404, detail=f"Approval '{approval_id}' not found")
+            if appr["status"] != "PENDING":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Approval '{approval_id}' already decided ({appr['status']})",
                 )
-                atomic_write_text(out_file, msg.as_string())
-                exec_status = "EXECUTED"
-                exec_path_rel = to_posix_rel(out_file, cfg.project_root)
-            elif tool_name == "delete_vault_record":
-                target_citekey = str((appr.get("payload") or {}).get("citekey", ""))
-                if target_citekey:
-                    src_md = cfg.papers_dir / f"{target_citekey}.md"
+
+            exec_status = "NONE"
+            exec_path_rel: str | None = None
+
+            if payload.decision == "APPROVE":
+                tool_name = appr["tool_name"]
+                if tool_name == "send_external_email":
+                    msg = EmailMessage()
+                    appr_payload = appr.get("payload") or {}
+                    safe_to = scrubber.scrub_text(_strip_crlf(str(appr_payload.get("to", "recipient@example.org"))))
+                    safe_subj = scrubber.scrub_text(
+                        _strip_crlf(str(appr_payload.get("subject", "LitSentinel Approved Outbox Message")))
+                    )
+                    safe_body = scrubber.scrub_text(str(appr_payload.get("body", "")))
+                    msg["From"] = "litsentinel-outbox@localhost"
+                    msg["To"] = safe_to
+                    msg["Subject"] = safe_subj
+                    msg.set_content(safe_body)
+                    safe_out_name = sanitize_citekey(approval_id) + ".eml"
+                    out_file = assert_path_in_jail(
+                        cfg.outbox_approved_dir / safe_out_name, cfg.outbox_approved_dir
+                    )
+                    atomic_write_text(out_file, msg.as_string())
+                    exec_status = "EXECUTED"
+                    exec_path_rel = to_posix_rel(out_file, cfg.project_root)
+
+                elif tool_name == "delete_vault_record":
+                    raw_citekey = str((appr.get("payload") or {}).get("citekey", "")).strip()
+                    if not raw_citekey or "/" in raw_citekey or "\\" in raw_citekey or ".." in raw_citekey:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Rejected unsafe citekey in delete_vault_record: {raw_citekey!r}",
+                        )
+                    target_citekey = sanitize_citekey(raw_citekey)
+                    try:
+                        src_md = assert_path_in_jail(
+                            cfg.papers_dir / f"{target_citekey}.md", cfg.papers_dir
+                        )
+                    except PolicyDeniedError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+                    # Archive markdown copy safely, then delete from SQLite (ON DELETE CASCADE) & regenerate
+                    archived_rel: str | None = None
                     if src_md.exists():
                         archived = assert_path_in_jail(
-                            cfg.archive_deleted_dir / src_md.name, cfg.vault_root
+                            cfg.archive_deleted_dir / f"{target_citekey}.md",
+                            cfg.archive_deleted_dir,
                         )
-                        shutil.move(str(src_md), str(archived))
-                        exec_path_rel = to_posix_rel(archived, cfg.project_root)
-                    with connect_sqlite(cfg.vault_db_path) as vconn:
+                        shutil.copy2(str(src_md), str(archived))
+                        archived_rel = to_posix_rel(archived, cfg.project_root)
+
+                    with db_session(cfg.vault_db_path) as vconn:
                         vconn.execute("DELETE FROM papers WHERE citekey = ?", (target_citekey,))
                     regenerate_derived_files(cfg, scrubber)
-                exec_status = "EXECUTED"
-            else:
-                exec_status = "EXECUTED"
+                    exec_status = "EXECUTED"
+                    exec_path_rel = archived_rel
+                else:
+                    exec_status = "EXECUTED"
 
-        # Append explicit human decision + execution proof into the run's hash-chained audit trail
-        audit_seq: int | None = None
-        run_row = control_store.get_run(appr["run_id"])
-        if run_row and run_row.get("audit_log_path"):
-            log_path = cfg.project_root / run_row["audit_log_path"]
-            chain = AuditChain.open_existing(run_id=appr["run_id"], log_path=log_path, scrubber=scrubber)
-            event_type = "APPROVAL_EXECUTED" if payload.decision == "APPROVE" else "APPROVAL_REJECTED"
-            entry = await chain.append(
-                event_type=event_type,
-                stage="COMMIT",
-                tier=2,
-                tool_name=appr["tool_name"],
-                artifact_id=appr.get("artifact_id"),
-                summary=f"Human operator {payload.decision}D {approval_id} ({appr['tool_name']})",
-                details={
-                    "approval_id": approval_id,
-                    "decision": payload.decision,
-                    "note": payload.note,
-                    "execution_status": exec_status,
-                    "execution_artifact_path": exec_path_rel,
-                },
-                budget_snapshot=run_row.get("budget_snapshot") or {},
-                force_fsync=True,
+            # Append via shared AuditRegistry singleton so concurrent runs/approvals NEVER fork chain (C3!)
+            audit_seq: int | None = None
+            run_row = control_store.get_run(appr["run_id"])
+            if run_row and run_row.get("audit_log_path"):
+                log_path = cfg.project_root / run_row["audit_log_path"]
+                chain = await audit_registry.get_or_open(appr["run_id"], log_path)
+                event_type = "APPROVAL_EXECUTED" if payload.decision == "APPROVE" else "APPROVAL_REJECTED"
+                entry = await chain.append(
+                    event_type=event_type,
+                    stage="COMMIT",
+                    tier=2,
+                    tool_name=appr["tool_name"],
+                    artifact_id=appr.get("artifact_id"),
+                    summary=f"Human operator {payload.decision}D {approval_id} ({appr['tool_name']})",
+                    details={
+                        "approval_id": approval_id,
+                        "decision": payload.decision,
+                        "note": payload.note,
+                        "execution_status": exec_status,
+                        "execution_artifact_path": exec_path_rel,
+                    },
+                    budget_snapshot=run_row.get("budget_snapshot") or {},
+                    force_fsync=True,
+                )
+                audit_seq = int(entry["seq"])
+                sse_broker.publish(appr["run_id"], "audit", entry, audit_seq=audit_seq)
+                sse_broker.publish(appr["run_id"], "vault_updated", {"sections": ["approvals", "papers"]})
+
+            updated = control_store.resolve_approval(
+                approval_id,
+                status="APPROVED" if payload.decision == "APPROVE" else "REJECTED",
+                decided_by="human_operator",
+                decision_note=scrubber.scrub_text(payload.note),
+                execution_status=exec_status,
+                execution_artifact_path=exec_path_rel,
+                audit_seq=audit_seq,
             )
-            audit_seq = int(entry["seq"])
-            sse_broker.publish(appr["run_id"], "audit", entry, audit_seq=audit_seq)
-            sse_broker.publish(appr["run_id"], "vault_updated", {"sections": ["approvals"]})
-
-        updated = control_store.resolve_approval(
-            approval_id,
-            status="APPROVED" if payload.decision == "APPROVE" else "REJECTED",
-            decided_by="human_operator",
-            decision_note=payload.note,
-            execution_status=exec_status,
-            execution_artifact_path=exec_path_rel,
-            audit_seq=audit_seq,
-        )
-        return updated or {}
+            return scrubber.scrub_obj(updated or {})
 
     @app.post("/api/v1/sandbox/reset")
     async def sandbox_reset(
@@ -629,6 +723,3 @@ def create_app(
             }
 
     return app
-
-
-app = create_app()

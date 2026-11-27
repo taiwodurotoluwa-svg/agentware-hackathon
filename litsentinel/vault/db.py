@@ -1,19 +1,47 @@
-"""Split SQLite persistence (control.db + vault.db) with online backup() & integrity checks.
+"""Split SQLite persistence (control.db + vault.db) with online backup() & leak-free sessions.
 
-Architectural invariant (R-01):
+Architectural invariants (R-01, C4, M9):
 - vault/control.db holds operational plane (runs, patrol_queue, approvals) and is NEVER rolled back.
 - vault/vault.db holds domain knowledge ledger and is snapshotted/restored exclusively via
-  sqlite3.Connection.backup() inside the commit mutex (WAL-safe, zero Windows PermissionError).
+  sqlite3.Connection.backup() inside the commit mutex (WAL-safe, atomic .tmp -> os.replace).
+- Every DB access uses db_session() which commits/rolls back AND explicitly closes the connection.
+- PRAGMA journal_mode=WAL is set once in init_databases(), never on per-query read connections.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+RUN_UPDATABLE_COLUMNS: frozenset[str] = frozenset(
+    {
+        "status",
+        "ended_at",
+        "items_total",
+        "items_processed",
+        "items_quarantined",
+        "steps_used",
+        "llm_calls_used",
+        "tokens_used",
+        "cost_usd",
+        "kill_reason",
+        "kill_surface",
+        "kill_mode",
+        "kill_latency_ms",
+        "rollback_verified",
+        "pre_manifest_sha256",
+        "post_manifest_sha256",
+        "budget_snapshot",
+        "last_checkpoint_seq",
+    }
+)
 
 CONTROL_SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -56,7 +84,7 @@ CREATE TABLE IF NOT EXISTS patrol_queue (
     status TEXT NOT NULL DEFAULT 'PENDING',
     attempts INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
-    FOREIGN KEY (run_id) REFERENCES runs(run_id)
+    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_patrol_queue_run_status
@@ -79,7 +107,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     audit_seq INTEGER,
     created_at TEXT NOT NULL,
     resolved_at TEXT,
-    FOREIGN KEY (run_id) REFERENCES runs(run_id)
+    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
 );
 """
 
@@ -120,7 +148,7 @@ CREATE TABLE IF NOT EXISTS papers (
     zombie_citations_count INTEGER NOT NULL DEFAULT 0,
     markdown_path TEXT,
     added_at TEXT NOT NULL,
-    FOREIGN KEY (artifact_id) REFERENCES artifacts(artifact_id)
+    FOREIGN KEY (artifact_id) REFERENCES artifacts(artifact_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS paper_references (
@@ -130,7 +158,7 @@ CREATE TABLE IF NOT EXISTS paper_references (
     cited_title_norm TEXT NOT NULL DEFAULT '',
     cited_first_author_norm TEXT NOT NULL DEFAULT '',
     raw_citation_text TEXT NOT NULL DEFAULT '',
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
+    FOREIGN KEY (paper_id) REFERENCES papers(paper_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_paper_refs_doi ON paper_references(cited_doi);
@@ -147,7 +175,7 @@ CREATE TABLE IF NOT EXISTS cited_retraction_alerts (
     retraction_reason TEXT,
     detected_via TEXT NOT NULL DEFAULT 'ingestion',
     detected_at TEXT NOT NULL,
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
+    FOREIGN KEY (paper_id) REFERENCES papers(paper_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS claims (
@@ -158,7 +186,7 @@ CREATE TABLE IF NOT EXISTS claims (
     page_number INTEGER,
     section TEXT,
     verified INTEGER NOT NULL DEFAULT 0,
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
+    FOREIGN KEY (paper_id) REFERENCES papers(paper_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS claim_relations (
@@ -169,8 +197,8 @@ CREATE TABLE IF NOT EXISTS claim_relations (
     confidence REAL NOT NULL DEFAULT 0.0,
     rationale TEXT NOT NULL DEFAULT '',
     detected_at TEXT NOT NULL,
-    FOREIGN KEY (new_claim_id) REFERENCES claims(claim_id),
-    FOREIGN KEY (existing_claim_id) REFERENCES claims(claim_id)
+    FOREIGN KEY (new_claim_id) REFERENCES claims(claim_id) ON DELETE CASCADE,
+    FOREIGN KEY (existing_claim_id) REFERENCES claims(claim_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS deadlines (
@@ -187,7 +215,7 @@ CREATE TABLE IF NOT EXISTS deadlines (
     submission_url TEXT,
     status TEXT NOT NULL DEFAULT 'ACTIVE',
     conflict_details_json TEXT NOT NULL DEFAULT '[]',
-    FOREIGN KEY (source_artifact_id) REFERENCES artifacts(artifact_id)
+    FOREIGN KEY (source_artifact_id) REFERENCES artifacts(artifact_id) ON DELETE CASCADE
 );
 """
 
@@ -197,36 +225,50 @@ def utc_now_iso() -> str:
 
 
 def connect_sqlite(db_path: Path) -> sqlite3.Connection:
-    """Open a WAL-mode SQLite connection with safe busy timeout and Row factory."""
+    """Open a SQLite connection with busy timeout & FK enforcement (caller must close!)."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=10.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA busy_timeout=5000;")
     return conn
 
 
+@contextmanager
+def db_session(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Commit on clean exit, roll back on error, and ALWAYS close the SQLite handle."""
+    conn = connect_sqlite(db_path)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def init_databases(control_db_path: Path, vault_db_path: Path) -> None:
-    """Create both split SQLite databases idempotently."""
-    with connect_sqlite(control_db_path) as cconn:
+    """Create both split SQLite databases idempotently in persistent WAL mode."""
+    with db_session(control_db_path) as cconn:
         cconn.executescript(CONTROL_SCHEMA_SQL)
-    with connect_sqlite(vault_db_path) as vconn:
+    with db_session(vault_db_path) as vconn:
         vconn.executescript(VAULT_SCHEMA_SQL)
 
 
 def snapshot_vault_db(vault_db_path: Path, snapshot_path: Path) -> Path:
-    """Create a WAL-safe online snapshot of vault.db via sqlite3.Connection.backup()."""
+    """Create an atomic, WAL-safe online snapshot of vault.db via sqlite3.Connection.backup()."""
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-    if snapshot_path.exists():
-        snapshot_path.unlink()
+    tmp_snap = snapshot_path.with_suffix(".db.tmp")
+    tmp_snap.unlink(missing_ok=True)
     src = connect_sqlite(vault_db_path)
-    dst = sqlite3.connect(str(snapshot_path), timeout=10.0)
+    dst = sqlite3.connect(str(tmp_snap), timeout=10.0)
     try:
         src.backup(dst)
     finally:
         dst.close()
         src.close()
+    os.replace(tmp_snap, snapshot_path)
     return snapshot_path
 
 
@@ -248,12 +290,9 @@ def check_sqlite_integrity(db_path: Path) -> bool:
     """Run PRAGMA integrity_check and return True iff result is exactly 'ok'."""
     if not db_path.exists():
         return False
-    conn = connect_sqlite(db_path)
-    try:
+    with db_session(db_path) as conn:
         rows = conn.execute("PRAGMA integrity_check;").fetchall()
         return len(rows) == 1 and str(rows[0][0]).lower() == "ok"
-    finally:
-        conn.close()
 
 
 def prune_orphan_paper_markdowns(vault_root: Path, vault_db_path: Path) -> list[str]:
@@ -261,12 +300,9 @@ def prune_orphan_paper_markdowns(vault_root: Path, vault_db_path: Path) -> list[
     papers_dir = vault_root / "papers"
     if not papers_dir.exists():
         return []
-    conn = connect_sqlite(vault_db_path)
-    try:
+    with db_session(vault_db_path) as conn:
         rows = conn.execute("SELECT citekey FROM papers;").fetchall()
         valid_names = {f"{row['citekey']}.md" for row in rows}
-    finally:
-        conn.close()
 
     pruned: list[str] = []
     for md_file in sorted(papers_dir.glob("*.md")):
@@ -315,6 +351,23 @@ class ControlStore:
     def __init__(self, control_db_path: Path) -> None:
         self.db_path = control_db_path
 
+    def reconcile_crashed_runs(self) -> int:
+        """On startup, reconcile orphaned RUNNING rows from prior crashed processes."""
+        now = utc_now_iso()
+        with db_session(self.db_path) as conn:
+            rows = conn.execute("SELECT run_id FROM runs WHERE status = 'RUNNING'").fetchall()
+            for r in rows:
+                rid = str(r["run_id"])
+                conn.execute(
+                    "UPDATE runs SET status = 'FAILED', ended_at = ?, kill_reason = 'process_restart_reconciled' WHERE run_id = ?",
+                    (now, rid),
+                )
+                conn.execute(
+                    "UPDATE patrol_queue SET status = 'PENDING', updated_at = ? WHERE run_id = ? AND status = 'IN_PROGRESS'",
+                    (now, rid),
+                )
+            return len(rows)
+
     def create_run(
         self,
         *,
@@ -328,7 +381,7 @@ class ControlStore:
         budget_snapshot: dict[str, Any] | None = None,
     ) -> None:
         now = utc_now_iso()
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -356,6 +409,8 @@ class ControlStore:
         columns = []
         values = []
         for key, value in fields.items():
+            if key not in RUN_UPDATABLE_COLUMNS:
+                raise ValueError(f"Disallowed column in update_run: {key!r}")
             if key == "budget_snapshot":
                 columns.append("budget_snapshot_json = ?")
                 values.append(json.dumps(value, sort_keys=True))
@@ -363,25 +418,25 @@ class ControlStore:
                 columns.append(f"{key} = ?")
                 values.append(value)
         values.append(run_id)
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             conn.execute(f"UPDATE runs SET {', '.join(columns)} WHERE run_id = ?", values)
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return self._row_to_run(row) if row else None
 
     def list_runs(self, limit: int = 50, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             total = int(conn.execute("SELECT COUNT(*) FROM runs;").fetchone()[0])
             rows = conn.execute(
-                "SELECT * FROM runs ORDER BY started_at DESC LIMIT ? OFFSET ?",
+                "SELECT * FROM runs ORDER BY started_at DESC, run_id DESC LIMIT ? OFFSET ?",
                 (limit, offset),
             ).fetchall()
             return [self._row_to_run(r) for r in rows], total
 
     def get_active_run_id(self) -> str | None:
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             row = conn.execute(
                 "SELECT run_id FROM runs WHERE status = 'RUNNING' ORDER BY started_at DESC LIMIT 1"
             ).fetchone()
@@ -389,7 +444,7 @@ class ControlStore:
 
     def enqueue_items(self, run_id: str, items: list[dict[str, Any]]) -> None:
         now = utc_now_iso()
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             for idx, item in enumerate(items):
                 conn.execute(
                     """
@@ -411,7 +466,7 @@ class ControlStore:
 
     def set_queue_status(self, queue_id: str, status: str, *, increment_attempts: bool = False) -> None:
         now = utc_now_iso()
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             if increment_attempts:
                 conn.execute(
                     "UPDATE patrol_queue SET status = ?, attempts = attempts + 1, updated_at = ? WHERE queue_id = ?",
@@ -424,7 +479,7 @@ class ControlStore:
                 )
 
     def get_pending_queue(self, run_id: str) -> list[dict[str, Any]]:
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM patrol_queue
@@ -436,9 +491,8 @@ class ControlStore:
             return [dict(r) for r in rows]
 
     def reset_in_progress_to_pending(self, run_id: str) -> int:
-        """Reset any interrupted IN_PROGRESS row back to PENDING (halt_keep_checkpoints)."""
         now = utc_now_iso()
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             cur = conn.execute(
                 """
                 UPDATE patrol_queue
@@ -450,11 +504,24 @@ class ControlStore:
             return cur.rowcount
 
     def reset_all_queue_to_pending(self, run_id: str) -> int:
-        """Reset ALL rows for run_id back to PENDING (halt_and_rollback_run)."""
         now = utc_now_iso()
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             cur = conn.execute(
                 "UPDATE patrol_queue SET status = 'PENDING', updated_at = ? WHERE run_id = ?",
+                (now, run_id),
+            )
+            return cur.rowcount
+
+    def supersede_pending_approvals(self, run_id: str) -> int:
+        """Mark pending approvals created by a rolled-back run as SUPERSEDED_ROLLBACK."""
+        now = utc_now_iso()
+        with db_session(self.db_path) as conn:
+            cur = conn.execute(
+                """
+                UPDATE approvals
+                SET status = 'SUPERSEDED_ROLLBACK', resolved_at = ?
+                WHERE run_id = ? AND status = 'PENDING'
+                """,
                 (now, run_id),
             )
             return cur.rowcount
@@ -472,10 +539,10 @@ class ControlStore:
         tier: int = 2,
     ) -> dict[str, Any]:
         now = utc_now_iso()
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             conn.execute(
                 """
-                INSERT INTO approvals (
+                INSERT OR IGNORE INTO approvals (
                     approval_id, run_id, artifact_id, tool_name, tier,
                     proposed_action, payload_json, rationale, status, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
@@ -495,15 +562,17 @@ class ControlStore:
         return self.get_approval(approval_id)  # type: ignore[return-value]
 
     def get_approval(self, approval_id: str) -> dict[str, Any] | None:
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             row = conn.execute(
                 "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
             ).fetchone()
             return self._row_to_approval(row) if row else None
 
     def list_approvals(self) -> list[dict[str, Any]]:
-        with connect_sqlite(self.db_path) as conn:
-            rows = conn.execute("SELECT * FROM approvals ORDER BY created_at DESC").fetchall()
+        with db_session(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM approvals ORDER BY created_at DESC, approval_id ASC"
+            ).fetchall()
             return [self._row_to_approval(r) for r in rows]
 
     def resolve_approval(
@@ -518,7 +587,7 @@ class ControlStore:
         audit_seq: int | None,
     ) -> dict[str, Any] | None:
         now = utc_now_iso()
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             conn.execute(
                 """
                 UPDATE approvals
@@ -567,7 +636,7 @@ class VaultStore:
         self.db_path = vault_db_path
 
     def counts(self) -> dict[str, int]:
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             def _count(query: str) -> int:
                 return int(conn.execute(query).fetchone()[0])
 
@@ -585,15 +654,21 @@ class VaultStore:
                 ),
             }
 
+    def get_latest_ingested_at(self) -> str | None:
+        """Return deterministic MAX(ingested_at) from vault.db for pure derived digest generation."""
+        with db_session(self.db_path) as conn:
+            row = conn.execute("SELECT MAX(ingested_at) AS ts FROM artifacts").fetchone()
+            return str(row["ts"]) if row and row["ts"] else None
+
     def has_live_artifacts(self) -> bool:
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             row = conn.execute(
                 "SELECT 1 FROM artifacts WHERE source_type IN ('arxiv', 'rss', 'live') LIMIT 1"
             ).fetchone()
             return row is not None
 
     def list_quarantined(self) -> list[dict[str, Any]]:
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             rows = conn.execute(
                 """
                 SELECT artifact_id, run_id, modality, source_type, source_uri,
@@ -601,7 +676,7 @@ class VaultStore:
                        policy_rules_triggered_json, ingested_at
                 FROM artifacts
                 WHERE status = 'QUARANTINED' OR tainted = 1
-                ORDER BY ingested_at DESC
+                ORDER BY ingested_at DESC, artifact_id ASC
                 """
             ).fetchall()
             result = []
@@ -613,7 +688,7 @@ class VaultStore:
             return result
 
     def get_quarantine_detail(self, artifact_id: str) -> dict[str, Any] | None:
-        with connect_sqlite(self.db_path) as conn:
+        with db_session(self.db_path) as conn:
             row = conn.execute(
                 "SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,)
             ).fetchone()
@@ -640,8 +715,13 @@ class VaultStore:
             }
 
     def get_overview(self, vault_root: Path) -> dict[str, Any]:
-        with connect_sqlite(self.db_path) as conn:
-            papers = [dict(r) for r in conn.execute("SELECT * FROM papers ORDER BY added_at DESC").fetchall()]
+        with db_session(self.db_path) as conn:
+            papers = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM papers ORDER BY added_at DESC, paper_id ASC"
+                ).fetchall()
+            ]
             for p in papers:
                 p["authors"] = json.loads(p.pop("authors_json") or "[]")
 
@@ -652,7 +732,7 @@ class VaultStore:
                     SELECT a.*, p.citekey, p.title AS paper_title
                     FROM cited_retraction_alerts a
                     JOIN papers p ON p.paper_id = a.paper_id
-                    ORDER BY a.detected_at DESC
+                    ORDER BY a.detected_at DESC, a.alert_id ASC
                     """
                 ).fetchall()
             ]
@@ -666,13 +746,14 @@ class VaultStore:
                 JOIN papers p ON p.paper_id = a.paper_id
                 LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
                 GROUP BY a.cited_doi, a.cited_title
+                ORDER BY a.cited_doi ASC
                 """
             ).fetchall()
             blast_radius = [
                 {
                     "retracted_doi": r["cited_doi"],
                     "retracted_title": r["cited_title"],
-                    "affected_papers": [k for k in (r["citekeys"] or "").split(",") if k],
+                    "affected_papers": sorted(k for k in (r["citekeys"] or "").split(",") if k),
                     "affected_claims_count": int(r["claims_count"] or 0),
                 }
                 for r in blast_rows
@@ -692,12 +773,17 @@ class VaultStore:
                     JOIN papers p1 ON p1.paper_id = c1.paper_id
                     JOIN claims c2 ON c2.claim_id = cr.existing_claim_id
                     JOIN papers p2 ON p2.paper_id = c2.paper_id
-                    ORDER BY cr.detected_at DESC
+                    ORDER BY cr.detected_at DESC, cr.relation_id ASC
                     """
                 ).fetchall()
             ]
 
-            deadlines = [dict(r) for r in conn.execute("SELECT * FROM deadlines ORDER BY deadline_iso ASC").fetchall()]
+            deadlines = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM deadlines ORDER BY deadline_iso ASC, deadline_id ASC"
+                ).fetchall()
+            ]
             for dl in deadlines:
                 dl["conflict_details"] = json.loads(dl.pop("conflict_details_json") or "[]")
 

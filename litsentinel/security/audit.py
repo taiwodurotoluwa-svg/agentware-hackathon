@@ -1,4 +1,12 @@
-"""Lock-serialized, cross-platform SHA-256 hash-chained JSONL Audit Trail."""
+"""Lock-serialized, cross-platform SHA-256 hash-chained JSONL Audit Trail + AuditRegistry.
+
+Fixes C3 & M8:
+- AuditRegistry ensures runner, KillCoordinator, and decide_approval ALWAYS append through
+  the exact same AuditChain instance & asyncio.Lock per run_id (zero chain forks!).
+- Validates/coerces Pydantic fields BEFORE hashing so on-disk JSON always matches hashed bytes.
+- verify_audit_log() handles malformed JSONL gracefully (returns valid=False instead of HTTP 500)
+  and verifies consistent run_id + distinct expected vs computed hashes on prev_hash breaks.
+"""
 
 from __future__ import annotations
 
@@ -104,29 +112,29 @@ class AuditChain:
             scrubbed_summary = self.scrubber.scrub_text(summary)
             scrubbed_details = self.scrubber.scrub_obj(details or {})
 
-            body: dict[str, Any] = {
-                "seq": self._next_seq,
-                "ts": utc_now_iso(),
-                "run_id": self.run_id,
-                "event_type": event_type,
-                "stage": stage,
-                "tier": tier,
-                "tool_name": tool_name,
-                "artifact_id": artifact_id,
-                "summary": scrubbed_summary,
-                "details": scrubbed_details,
-                "latency_ms": max(0, int(latency_ms)),
-                "budget_snapshot": snap_dict,
-                "prev_hash": self._prev_hash,
-            }
-            entry_hash = compute_entry_hash(body)
-            full_entry = dict(body)
-            full_entry["entry_hash"] = entry_hash
+            # Validate & coerce via Pydantic FIRST (with placeholder hash), THEN hash the coerced dict!
+            coerced = AuditEntry(
+                seq=self._next_seq,
+                ts=utc_now_iso(),
+                run_id=self.run_id,
+                event_type=event_type,
+                stage=stage,
+                tier=tier,
+                tool_name=tool_name,
+                artifact_id=artifact_id,
+                summary=scrubbed_summary,
+                details=scrubbed_details,
+                latency_ms=max(0, int(latency_ms)),
+                budget_snapshot=BudgetSnapshot(**snap_dict),
+                prev_hash=self._prev_hash,
+                entry_hash=GENESIS_PREV_HASH,
+            ).model_dump()
 
-            # Validate canonical Pydantic contract before persisting
-            validated = AuditEntry(**full_entry).model_dump()
-            line = canonical_json_bytes(validated).decode("utf-8") + "\n"
+            body_for_hash = {k: v for k, v in coerced.items() if k != "entry_hash"}
+            entry_hash = compute_entry_hash(body_for_hash)
+            coerced["entry_hash"] = entry_hash
 
+            line = canonical_json_bytes(coerced).decode("utf-8") + "\n"
             with open(self.log_path, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(line)
                 fh.flush()
@@ -135,11 +143,34 @@ class AuditChain:
 
             self._next_seq += 1
             self._prev_hash = entry_hash
-            return validated
+            return coerced
+
+
+class AuditRegistry:
+    """Process-wide per-run_id AuditChain registry preventing concurrent dual-instance forks."""
+
+    def __init__(self, scrubber: SecretScrubber) -> None:
+        self._scrubber = scrubber
+        self._chains: dict[str, AuditChain] = {}
+        self._registry_lock = asyncio.Lock()
+
+    async def get_or_open(self, run_id: str, log_path: Path) -> AuditChain:
+        async with self._registry_lock:
+            existing = self._chains.get(run_id)
+            if existing is not None and existing.log_path == log_path:
+                return existing
+            chain = AuditChain.open_existing(
+                run_id=run_id, log_path=log_path, scrubber=self._scrubber
+            )
+            self._chains[run_id] = chain
+            return chain
+
+    def clear(self) -> None:
+        self._chains.clear()
 
 
 def read_audit_entries(log_path: Path) -> list[dict[str, Any]]:
-    """Read all JSONL audit records from disk."""
+    """Read all valid JSONL audit records from disk."""
     if not log_path.exists():
         return []
     entries: list[dict[str, Any]] = []
@@ -157,15 +188,42 @@ def verify_audit_log(
     *,
     simulate_tamper_seq: int | None = None,
 ) -> AuditVerifyResponse:
-    """Verify SHA-256 hash chain integrity; optional read-only in-memory 1-byte tamper simulation."""
-    entries = read_audit_entries(log_path)
-    if not entries:
+    """Verify SHA-256 hash chain integrity; handles malformed JSONL gracefully + read-only tamper test."""
+    if not log_path.exists():
         return AuditVerifyResponse(
             valid=True,
             checked_entries=0,
             head_hash=None,
             simulated=simulate_tamper_seq is not None,
         )
+
+    raw_lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    if not raw_lines:
+        return AuditVerifyResponse(
+            valid=True,
+            checked_entries=0,
+            head_hash=None,
+            simulated=simulate_tamper_seq is not None,
+        )
+
+    entries: list[dict[str, Any]] = []
+    for idx, line in enumerate(raw_lines):
+        try:
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                raise ValueError("Audit line is not a JSON object")
+            entries.append(obj)
+        except Exception:
+            return AuditVerifyResponse(
+                valid=False,
+                checked_entries=len(raw_lines),
+                broken_at_seq=idx,
+                expected_hash="valid_json_entry",
+                computed_hash="malformed_jsonl_line",
+                cascading_invalid_count=len(raw_lines) - idx,
+                head_hash=None,
+                simulated=simulate_tamper_seq is not None,
+            )
 
     simulated = simulate_tamper_seq is not None
     if simulated:
@@ -183,15 +241,42 @@ def verify_audit_log(
         entries[target_idx]["summary"] = flipped
 
     expected_prev = GENESIS_PREV_HASH
+    expected_run_id = str(entries[0].get("run_id", ""))
+
     for idx, entry in enumerate(entries):
         seq = int(entry.get("seq", -1))
         recorded_hash = str(entry.get("entry_hash", ""))
         recorded_prev = str(entry.get("prev_hash", ""))
+        entry_run_id = str(entry.get("run_id", ""))
 
         body = {k: v for k, v in entry.items() if k != "entry_hash"}
         recomputed = compute_entry_hash(body)
 
-        if seq != idx or recorded_prev != expected_prev or recomputed != recorded_hash:
+        if entry_run_id != expected_run_id:
+            return AuditVerifyResponse(
+                valid=False,
+                checked_entries=len(entries),
+                broken_at_seq=seq if seq >= 0 else idx,
+                expected_hash=f"run_id:{expected_run_id}",
+                computed_hash=f"run_id:{entry_run_id}",
+                cascading_invalid_count=len(entries) - idx,
+                head_hash=str(entries[-1].get("entry_hash")),
+                simulated=simulated,
+            )
+
+        if recorded_prev != expected_prev:
+            return AuditVerifyResponse(
+                valid=False,
+                checked_entries=len(entries),
+                broken_at_seq=seq if seq >= 0 else idx,
+                expected_hash=f"prev_hash:{expected_prev}",
+                computed_hash=f"prev_hash:{recorded_prev}",
+                cascading_invalid_count=len(entries) - idx,
+                head_hash=str(entries[-1].get("entry_hash")),
+                simulated=simulated,
+            )
+
+        if seq != idx or recomputed != recorded_hash:
             return AuditVerifyResponse(
                 valid=False,
                 checked_entries=len(entries),

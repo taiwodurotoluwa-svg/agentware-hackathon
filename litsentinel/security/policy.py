@@ -1,4 +1,4 @@
-"""Three-tier PolicyEngine, symlink-safe path jail, and deterministic output escapers."""
+"""Three-tier PolicyEngine, symlink/junction-safe path jail, and hardened output escapers."""
 
 from __future__ import annotations
 
@@ -59,12 +59,34 @@ WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
 
 CITEKEY_RE = re.compile(r"^[a-z0-9_]{3,64}$")
 DANGEROUS_LATEX_RE = re.compile(
-    r"\\(?:write18|immediate|openout|openin|input|include|catcode|csname|expandafter|newwrite)\b",
+    r"\\(?:write\d*|immediate|openout|openin|input|include|catcode|csname|"
+    r"expandafter|newwrite|directlua|luaexec|read|def|edef|gdef|xdef|let)\b",
     re.IGNORECASE,
 )
-RAW_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+_BIBTEX_MAP: dict[str, str] = {
+    "\\": r"\textbackslash{}",
+    "{": r"\{",
+    "}": r"\}",
+    "%": r"\%",
+    "#": r"\#",
+    "$": r"\$",
+    "&": r"\&",
+    "_": r"\_",
+    "^": r"\textasciicircum{}",
+    "~": r"\textasciitilde{}",
+}
+_BIBTEX_RE = re.compile(r"[\\{}%#$&_~^]")
+
+RAW_HTML_TAG_RE = re.compile(r"<[^>]*>")
 JS_LINK_RE = re.compile(r"\]\(\s*(?:javascript|vbscript|data)\s*:[^)]*\)", re.IGNORECASE)
-EXT_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*https?://[^)]*\)", re.IGNORECASE)
+EXT_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(?:https?:)?//[^)]*\)", re.IGNORECASE)
+REF_DEF_DANGEROUS_RE = re.compile(
+    r"(?im)^\s*\[[^\]]+\]\s*:\s*(?:javascript:|vbscript:|data:|(?:https?:)?//).*$"
+)
+INVALID_HOST_CHARS_RE = re.compile(r"[\s/:@]")
+
+_IS_JUNCTION = getattr(os.path, "isjunction", lambda _p: False)
 
 
 @dataclass
@@ -78,33 +100,54 @@ class PolicyDeniedError(Exception):
         return f"[{self.rule}] Tier-{self.tier} denial on '{self.tool_name}': {self.reason}"
 
 
-def assert_path_in_jail(target: Path, jail_root: Path) -> Path:
-    """Ensure target is strictly inside jail_root with ZERO symlink segments."""
+def _is_link_or_junction(path: Path) -> bool:
+    return bool(os.path.islink(path) or _IS_JUNCTION(path))
+
+
+def assert_path_in_jail(target: Path, jail_root: Path, *, allow_root: bool = False) -> Path:
+    """Ensure target is strictly inside jail_root with ZERO symlink or NTFS-junction segments."""
     root_resolved = jail_root.resolve()
     candidate = target if target.is_absolute() else (root_resolved / target)
 
-    # Reject symlinks on every existing segment inside the jail (and the target itself)
-    if os.path.islink(candidate):
+    # First verify target itself isn't a symlink/junction
+    if _is_link_or_junction(candidate):
         raise PolicyDeniedError(
             rule="PATH_SYMLINK_BLOCKED",
             tier=1,
             tool_name="path_jail",
-            reason=f"Symlink rejected: {candidate.name}",
+            reason=f"Symlink/junction rejected: {candidate.name}",
         )
 
-    # Walk parents between candidate and root (or filesystem root)
-    probe = candidate
-    for _ in range(64):
-        if os.path.islink(probe):
-            raise PolicyDeniedError(
-                rule="PATH_SYMLINK_BLOCKED",
-                tier=1,
-                tool_name="path_jail",
-                reason=f"Symlink segment rejected in path: {probe.name}",
-            )
-        if probe == root_resolved or probe.parent == probe:
+    # If candidate was constructed relative to jail_root (unresolved), check every segment below jail_root
+    # without ever inspecting symlinked OS ancestor dirs above jail_root (e.g. macOS /var -> /private/var).
+    rel_parts: tuple[str, ...] | None = None
+    for base in (jail_root, root_resolved):
+        try:
+            rel_parts = candidate.relative_to(base).parts
             break
-        probe = probe.parent
+        except ValueError:
+            continue
+
+    if rel_parts is not None:
+        walk = root_resolved
+        for part in rel_parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise PolicyDeniedError(
+                    rule="PATH_JAIL_ESCAPE",
+                    tier=1,
+                    tool_name="path_jail",
+                    reason=f"Path traversal rejected: {target}",
+                )
+            walk = walk / part
+            if _is_link_or_junction(walk):
+                raise PolicyDeniedError(
+                    rule="PATH_SYMLINK_BLOCKED",
+                    tier=1,
+                    tool_name="path_jail",
+                    reason=f"Symlink/junction segment rejected: {walk.name}",
+                )
 
     resolved = candidate.resolve()
     if not resolved.is_relative_to(root_resolved):
@@ -114,12 +157,32 @@ def assert_path_in_jail(target: Path, jail_root: Path) -> Path:
             tool_name="path_jail",
             reason=f"Path escapes jail root: {target}",
         )
+    if not allow_root and resolved == root_resolved:
+        raise PolicyDeniedError(
+            rule="PATH_JAIL_ESCAPE",
+            tier=1,
+            tool_name="path_jail",
+            reason="Target may not be the jail root directory itself",
+        )
+
+    # Also walk every segment of the resolved relative path top-down inside root_resolved
+    walk_resolved = root_resolved
+    for part in resolved.relative_to(root_resolved).parts:
+        walk_resolved = walk_resolved / part
+        if _is_link_or_junction(walk_resolved):
+            raise PolicyDeniedError(
+                rule="PATH_SYMLINK_BLOCKED",
+                tier=1,
+                tool_name="path_jail",
+                reason=f"Symlink/junction segment rejected: {walk_resolved.name}",
+            )
+
     return resolved
 
 
 def sanitize_citekey(raw: str) -> str:
     """Normalize and validate citekey strictly against ^[a-z0-9_]{3,64}$ & Windows device names."""
-    cleaned = re.sub(r"[^a-z0-9_]+", "_", raw.lower()).strip("_")
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", (raw or "").lower()).strip("_")
     cleaned = re.sub(r"_+", "_", cleaned)[:64]
     if len(cleaned) < 3:
         cleaned = f"ref_{cleaned or 'item'}"
@@ -131,34 +194,17 @@ def sanitize_citekey(raw: str) -> str:
 
 
 def escape_bibtex_value(text: str) -> str:
-    """Strip dangerous LaTeX execution primitives and escape BibTeX special characters."""
+    """Strip dangerous LaTeX macros and single-pass escape BibTeX special characters cleanly."""
     cleaned = DANGEROUS_LATEX_RE.sub("", text or "")
     cleaned = cleaned.replace("\r", " ").replace("\n", " ")
-    replacements = (
-        ("\\", r"\textbackslash{}"),
-        ("{", r"\{"),
-        ("}", r"\}"),
-        ("%", r"\%"),
-        ("#", r"\#"),
-        ("$", r"\$"),
-        ("&", r"\&"),
-        ("_", r"\_"),
-        ("^", r"\textasciicircum{}"),
-        ("~", r"\textasciitilde{}"),
-    )
-    for src, dst in replacements:
-        cleaned = cleaned.replace(src, dst)
+    cleaned = _BIBTEX_RE.sub(lambda m: _BIBTEX_MAP[m.group(0)], cleaned)
     return cleaned.strip()
 
 
 def escape_ics_text(text: str) -> str:
     """Strip CR/LF injection vectors and escape RFC 5545 property values."""
     cleaned = (text or "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    cleaned = (
-        cleaned.replace("\\", "\\\\")
-        .replace(";", r"\;")
-        .replace(",", r"\,")
-    )
+    cleaned = cleaned.replace("\\", "\\\\").replace(";", r"\;").replace(",", r"\,")
     return cleaned.strip()
 
 
@@ -182,14 +228,25 @@ def fold_ics_line(line: str, limit: int = 75) -> str:
 
 
 def sanitize_markdown_body(text: str) -> str:
-    """Neutralize raw HTML, javascript: links, remote tracking pixels, and YAML frontmatter breaks."""
+    """Neutralize nested/unclosed HTML, unsafe/reference links, tracking pixels, and YAML breaks."""
     cleaned = (text or "").replace("\r\n", "\n")
     cleaned = EXT_IMAGE_RE.sub("[external-image-stripped]", cleaned)
     cleaned = JS_LINK_RE.sub("](#blocked-unsafe-link)", cleaned)
-    cleaned = RAW_HTML_TAG_RE.sub("", cleaned)
+    cleaned = REF_DEF_DANGEROUS_RE.sub("[blocked-reference-link]", cleaned)
+
+    # Fixed-point loop defeats nested tags like `<scr<script>ipt>`
+    for _ in range(8):
+        next_cleaned = RAW_HTML_TAG_RE.sub("", cleaned)
+        if next_cleaned == cleaned:
+            break
+        cleaned = next_cleaned
+    # Escape any remaining unclosed angle brackets (e.g. `<img src=x onerror=alert(1)`)
+    cleaned = cleaned.replace("<", "&lt;").replace(">", "&gt;")
+
     safe_lines = []
     for line in cleaned.split("\n"):
-        if line.strip() == "---":
+        stripped = line.strip()
+        if stripped in {"---", "..."}:
             safe_lines.append("—")
         else:
             safe_lines.append(line)
@@ -216,7 +273,15 @@ class PolicyEngine:
         return 2
 
     def check_domain_allowed(self, host: str) -> None:
-        normalized = (host or "").strip().lower().rstrip(".")
+        raw_host = (host or "").strip()
+        if not raw_host or INVALID_HOST_CHARS_RE.search(raw_host):
+            raise PolicyDeniedError(
+                rule="DOMAIN_INVALID_HOST",
+                tier=2,
+                tool_name="http_fetch",
+                reason=f"Invalid host format rejected: {raw_host!r}",
+            )
+        normalized = raw_host.lower().rstrip(".")
         allowed = {d.lower().rstrip(".") for d in self.watchlist.allowed_domains}
         if normalized not in allowed:
             raise PolicyDeniedError(
