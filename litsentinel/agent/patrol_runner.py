@@ -127,7 +127,7 @@ class PatrolRunner:
         provider_used: str,
         resuming: bool = False,
         extend_budget_pct: int = 0,
-        ready_event: asyncio.Event | None = None,
+        ready_fut: asyncio.Future[None] | None = None,
     ) -> None:
         start_time = time.perf_counter()
         log_path = self.settings.audit_root / f"run_{run_id}.jsonl"
@@ -271,9 +271,19 @@ class PatrolRunner:
                     snapshot_path=snap_path,
                     budget=budget,
                 )
-            finally:
-                if ready_event is not None:
-                    ready_event.set()
+                if ready_fut is not None and not ready_fut.done():
+                    ready_fut.set_result(None)
+            except Exception as init_exc:
+                if self.control_store.get_run(run_id) is not None:
+                    self.control_store.update_run(
+                        run_id,
+                        status="FAILED",
+                        ended_at=utc_now_iso(),
+                        kill_reason=self.scrubber.scrub_text(str(init_exc))[:200],
+                    )
+                if ready_fut is not None and not ready_fut.done():
+                    ready_fut.set_exception(init_exc)
+                return
 
             halted_reason: str | None = None
             pending_rows = self.control_store.get_pending_queue(run_id)
@@ -338,7 +348,7 @@ class PatrolRunner:
                     last_checkpoint_seq=audit.last_seq,
                 )
 
-            # Final Digest Stage (runs on BOTH COMPLETED and HALTED_BUDGET!)
+            # Final Digest Stage — hold commit_mutex across terminal audit + control.db + SSE (H2!)
             self.kill_coordinator.assert_alive()
             await self._emit_stage(run_id, "DIGEST", None, "Generating structured Morning Digest")
             async with self.kill_coordinator.commit_mutex:
@@ -349,53 +359,52 @@ class PatrolRunner:
                     check_sqlite_integrity(self.settings.control_db_path)
                     and check_sqlite_integrity(self.settings.vault_db_path)
                 )
-
-            budget.elapsed_sec = round(time.perf_counter() - start_time, 2)
-            terminal_status = "HALTED_BUDGET" if halted_reason else "COMPLETED"
-            terminal_event = "CIRCUIT_BREAKER_TRIPPED" if halted_reason else "RUN_COMPLETED"
-            summary_msg = (
-                f"Patrol {run_id} halted by circuit breaker: {halted_reason}"
-                if halted_reason
-                else f"Patrol {run_id} completed cleanly ({budget.items_done} processed, {budget.items_quarantined} quarantined)"
-            )
-            done_entry = await audit.append(
-                event_type=terminal_event,
-                stage="DIGEST",
-                summary=summary_msg,
-                details={
-                    "vault_post_manifest_sha256": post_manifest,
-                    "sqlite_integrity_ok": sqlite_ok,
-                    "counts": self.vault_store.counts(),
-                    "halted_reason": halted_reason,
-                },
-                budget_snapshot=budget,
-                force_fsync=True,
-            )
-            self.sse_broker.publish(run_id, "audit", done_entry, audit_seq=done_entry["seq"])
-            self.sse_broker.publish(run_id, "vault_updated", {"sections": ["digest"]})
-            self.control_store.update_run(
-                run_id,
-                status=terminal_status,
-                ended_at=utc_now_iso(),
-                kill_reason=halted_reason,
-                post_manifest_sha256=post_manifest,
-                budget_snapshot=budget.model_dump(),
-                last_checkpoint_seq=done_entry["seq"],
-            )
-            self.sse_broker.publish(
-                run_id,
-                "terminal",
-                {
-                    "status": terminal_status,
-                    "summary": {
-                        "run_id": run_id,
+                budget.elapsed_sec = round(time.perf_counter() - start_time, 2)
+                terminal_status = "HALTED_BUDGET" if halted_reason else "COMPLETED"
+                terminal_event = "CIRCUIT_BREAKER_TRIPPED" if halted_reason else "RUN_COMPLETED"
+                summary_msg = (
+                    f"Patrol {run_id} halted by circuit breaker: {halted_reason}"
+                    if halted_reason
+                    else f"Patrol {run_id} completed cleanly ({budget.items_done} processed, {budget.items_quarantined} quarantined)"
+                )
+                done_entry = await audit.append(
+                    event_type=terminal_event,
+                    stage="DIGEST",
+                    summary=summary_msg,
+                    details={
+                        "vault_post_manifest_sha256": post_manifest,
+                        "sqlite_integrity_ok": sqlite_ok,
                         "counts": self.vault_store.counts(),
-                        "budget": budget.model_dump(),
-                        "audit_entries": verify_audit_log(log_path).checked_entries,
+                        "halted_reason": halted_reason,
                     },
-                    "tombstone": None,
-                },
-            )
+                    budget_snapshot=budget,
+                    force_fsync=True,
+                )
+                self.control_store.update_run(
+                    run_id,
+                    status=terminal_status,
+                    ended_at=utc_now_iso(),
+                    kill_reason=halted_reason,
+                    post_manifest_sha256=post_manifest,
+                    budget_snapshot=budget.model_dump(),
+                    last_checkpoint_seq=done_entry["seq"],
+                )
+                self.sse_broker.publish(run_id, "audit", done_entry, audit_seq=done_entry["seq"])
+                self.sse_broker.publish(run_id, "vault_updated", {"sections": ["digest"]})
+                self.sse_broker.publish(
+                    run_id,
+                    "terminal",
+                    {
+                        "status": terminal_status,
+                        "summary": {
+                            "run_id": run_id,
+                            "counts": self.vault_store.counts(),
+                            "budget": budget.model_dump(),
+                            "audit_entries": verify_audit_log(log_path).checked_entries,
+                        },
+                        "tombstone": None,
+                    },
+                )
         except KillSwitchTripped as exc:
             if not self.kill_coordinator.is_killing:
                 await self.kill_coordinator.finalize_external_kill(

@@ -265,7 +265,12 @@ def snapshot_vault_db(vault_db_path: Path, snapshot_path: Path) -> Path:
     dst = sqlite3.connect(str(tmp_snap), timeout=10.0)
     try:
         src.backup(dst)
-    finally:
+    except Exception:
+        dst.close()
+        src.close()
+        tmp_snap.unlink(missing_ok=True)
+        raise
+    else:
         dst.close()
         src.close()
     os.replace(tmp_snap, snapshot_path)
@@ -352,14 +357,19 @@ class ControlStore:
         self.db_path = control_db_path
 
     def reconcile_crashed_runs(self) -> int:
-        """On startup, reconcile orphaned RUNNING rows from prior crashed processes."""
+        """On startup, reconcile orphaned RUNNING rows as KILLED so pending items can cleanly Resume."""
         now = utc_now_iso()
         with db_session(self.db_path) as conn:
             rows = conn.execute("SELECT run_id FROM runs WHERE status = 'RUNNING'").fetchall()
             for r in rows:
                 rid = str(r["run_id"])
                 conn.execute(
-                    "UPDATE runs SET status = 'FAILED', ended_at = ?, kill_reason = 'process_restart_reconciled' WHERE run_id = ?",
+                    """
+                    UPDATE runs
+                    SET status = 'KILLED', ended_at = ?, kill_reason = 'process_restart_reconciled',
+                        kill_surface = 'signal'
+                    WHERE run_id = ?
+                    """,
                     (now, rid),
                 )
                 conn.execute(
@@ -635,24 +645,28 @@ class VaultStore:
     def __init__(self, vault_db_path: Path) -> None:
         self.db_path = vault_db_path
 
+    @staticmethod
+    def _counts_on_conn(conn: sqlite3.Connection) -> dict[str, int]:
+        def _count(query: str) -> int:
+            return int(conn.execute(query).fetchone()[0])
+
+        return {
+            "artifacts": _count("SELECT COUNT(*) FROM artifacts"),
+            "papers": _count("SELECT COUNT(*) FROM papers"),
+            "quarantined": _count("SELECT COUNT(*) FROM artifacts WHERE status = 'QUARANTINED'"),
+            "retraction_alerts": _count("SELECT COUNT(*) FROM cited_retraction_alerts"),
+            "contradictions": _count(
+                "SELECT COUNT(*) FROM claim_relations WHERE relation_type = 'CONTRADICTS'"
+            ),
+            "deadlines": _count("SELECT COUNT(*) FROM deadlines"),
+            "deadline_conflicts": _count(
+                "SELECT COUNT(*) FROM deadlines WHERE status = 'CONFLICT_NEEDS_REVIEW'"
+            ),
+        }
+
     def counts(self) -> dict[str, int]:
         with db_session(self.db_path) as conn:
-            def _count(query: str) -> int:
-                return int(conn.execute(query).fetchone()[0])
-
-            return {
-                "artifacts": _count("SELECT COUNT(*) FROM artifacts"),
-                "papers": _count("SELECT COUNT(*) FROM papers"),
-                "quarantined": _count("SELECT COUNT(*) FROM artifacts WHERE status = 'QUARANTINED'"),
-                "retraction_alerts": _count("SELECT COUNT(*) FROM cited_retraction_alerts"),
-                "contradictions": _count(
-                    "SELECT COUNT(*) FROM claim_relations WHERE relation_type = 'CONTRADICTS'"
-                ),
-                "deadlines": _count("SELECT COUNT(*) FROM deadlines"),
-                "deadline_conflicts": _count(
-                    "SELECT COUNT(*) FROM deadlines WHERE status = 'CONFLICT_NEEDS_REVIEW'"
-                ),
-            }
+            return self._counts_on_conn(conn)
 
     def get_latest_ingested_at(self) -> str | None:
         """Return deterministic MAX(ingested_at) from vault.db for pure derived digest generation."""
@@ -786,6 +800,7 @@ class VaultStore:
             ]
             for dl in deadlines:
                 dl["conflict_details"] = json.loads(dl.pop("conflict_details_json") or "[]")
+            snapshot_counts = self._counts_on_conn(conn)
 
         bib_path = vault_root / "references.bib"
         raw_bibtex = bib_path.read_text(encoding="utf-8") if bib_path.exists() else ""
@@ -797,5 +812,5 @@ class VaultStore:
             "contradictions": contradictions,
             "deadlines": deadlines,
             "bibtex": raw_bibtex,
-            "counts": self.counts(),
+            "counts": snapshot_counts,
         }

@@ -325,3 +325,70 @@ def test_verify_audit_log_handles_malformed_jsonl_and_run_id_mismatch(tmp_path: 
     assert res.broken_at_seq == 1
     assert res.computed_hash == "malformed_jsonl_line"
     assert res.cascading_invalid_count == 1
+
+    # Low #2: non-integer seq ("bad" / null) returns valid=False gracefully (never ValueError/TypeError!)
+    bad_seq_log = tmp_path / "audit" / "bad_seq.jsonl"
+    bad_seq_log.write_text('{"seq":"bad","run_id":"r1","prev_hash":"0","entry_hash":"x"}\n', encoding="utf-8")
+    res_seq = verify_audit_log(bad_seq_log)
+    assert res_seq.valid is False
+    assert res_seq.broken_at_seq == 0
+
+
+def test_pass2_hardening_scientific_markdown_nonlexical_jail_signal_chain_and_sse_drain(tmp_path: Path) -> None:
+    """Pass-2 audit regressions: H1 (signal chaining/idle), M1 (p < 0.001 preserved), M3 (.. jail), M4 (SSE drain)."""
+    import signal
+    from litsentinel.security.audit import AuditRegistry
+    from litsentinel.security.kill import KillCoordinator
+    from litsentinel.sse import SSEBroker
+
+    # M1: Scientific inequalities < and > are preserved (escaped), NOT deleted as fake HTML tags!
+    sci = "Sensitivity improved (p < 0.001) across cohorts with age > 65.\n[x]: javascript :alert(1)\n<scr<script>ipt>x</script>"
+    cleaned = sanitize_markdown_body(sci)
+    assert "p &lt; 0.001" in cleaned
+    assert "age &gt; 65" in cleaned
+    assert "across cohorts with age" in cleaned
+    assert "javascript" not in cleaned.lower()
+    assert "<script" not in cleaned.lower()
+
+    # M3: Non-lexical '..' path rejected unconditionally BEFORE resolve()
+    jail = tmp_path / "vault"
+    jail.mkdir()
+    with pytest.raises(PolicyDeniedError) as exc_info:
+        assert_path_in_jail(tmp_path / "other" / ".." / "vault" / "ok.md", jail)
+    assert exc_info.value.rule == "PATH_JAIL_ESCAPE"
+
+    # H1: install_signal_handlers chains to previous handler & NEVER creates .KILL_SWITCH when idle!
+    cfg = Settings.from_root(tmp_path / "sig_test")
+    cfg.ensure_dirs()
+    init_databases(cfg.control_db_path, cfg.vault_db_path)
+    scrubber = SecretScrubber()
+    kc = KillCoordinator(
+        settings=cfg,
+        control_store=ControlStore(cfg.control_db_path),
+        audit_registry=AuditRegistry(scrubber),
+        scrubber=scrubber,
+    )
+    chained_calls: list[int] = []
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    try:
+        signal.signal(signal.SIGINT, lambda s, _f: chained_calls.append(s))
+        kc.install_signal_handlers()
+        handler = signal.getsignal(signal.SIGINT)
+        assert callable(handler)
+        handler(signal.SIGINT, None)
+        assert chained_calls == [signal.SIGINT]
+        assert not cfg.kill_switch_file.exists()  # Idle Ctrl+C MUST NOT latch .KILL_SWITCH!
+    finally:
+        kc.restore_signal_handlers()
+        signal.signal(signal.SIGINT, orig_sigint)
+
+    # M4: Slow SSE subscriber queue is completely drained on QueueFull -> ONLY _CLOSE_SENTINEL remains
+    broker = SSEBroker()
+    q: asyncio.Queue = asyncio.Queue(maxsize=2)
+    q.put_nowait(("stage", {"n": 1}, None))
+    q.put_nowait(("stage", {"n": 2}, None))
+    broker._subscribers["run_slow"].append(q)
+    broker.publish("run_slow", "stage", {"n": 3})
+    assert q.qsize() == 1
+    ev_name, _, _ = q.get_nowait()
+    assert ev_name == "__close__"

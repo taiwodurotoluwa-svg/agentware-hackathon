@@ -22,6 +22,7 @@ from typing import Any
 from litsentinel.config import Settings
 from litsentinel.models import BudgetSnapshot, KillMode, KillSurface, KillTombstoneResponse
 from litsentinel.security.audit import AuditChain, AuditRegistry, verify_audit_log
+from litsentinel.security.scrubber import SecretScrubber
 from litsentinel.vault.db import (
     ControlStore,
     check_no_tmp_files,
@@ -65,11 +66,13 @@ class KillCoordinator:
         settings: Settings,
         control_store: ControlStore,
         audit_registry: AuditRegistry,
+        scrubber: SecretScrubber | None = None,
         regenerate_fn: Callable[[], None] | None = None,
     ) -> None:
         self.settings = settings
         self.control_store = control_store
         self.audit_registry = audit_registry
+        self.scrubber = scrubber or SecretScrubber()
         self.regenerate_fn = regenerate_fn
         self.commit_mutex = asyncio.Lock()
         self._kill_lock = asyncio.Lock()
@@ -79,6 +82,7 @@ class KillCoordinator:
         self._kill_reason: str = ""
         self._kill_mode: KillMode = "halt_keep_checkpoints"
         self._kill_surface: KillSurface = "file"
+        self._prev_signal_handlers: dict[int, Any] = {}
 
         self._active_run_id: str | None = None
         self._active_task: asyncio.Task[Any] | None = None
@@ -167,32 +171,68 @@ class KillCoordinator:
             )
 
     def install_signal_handlers(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        """Install cross-platform SIGINT/SIGTERM handlers using event-loop-safe cancellation (NO SIGUSR1)."""
+        """Install cross-platform SIGINT/SIGTERM handlers chained to Uvicorn's existing handlers (H1)."""
         if loop is not None:
             self._loop = loop
 
-        def _handle(signum: int, _frame: Any) -> None:
-            self._latched = True
-            self._kill_surface = "signal"
-            self._kill_reason = f"os_signal_{signum}"
-            try:
-                self.settings.kill_switch_file.parent.mkdir(parents=True, exist_ok=True)
-                self.settings.kill_switch_file.write_text(
-                    f"signal:{signum}:{utc_now_iso()}\n", encoding="utf-8"
-                )
-            except OSError:
-                pass
-            if self._active_task is not None and not self._active_task.done():
-                if self._loop is not None and not self._loop.is_closed():
-                    self._loop.call_soon_threadsafe(self._active_task.cancel)
-
         for sig_name in ("SIGINT", "SIGTERM"):
             sig = getattr(signal, sig_name, None)
-            if sig is not None:
-                try:
-                    signal.signal(sig, _handle)
-                except (ValueError, OSError):
-                    pass
+            if sig is None or sig in self._prev_signal_handlers:
+                continue
+            try:
+                prev_handler = signal.getsignal(sig)
+            except (ValueError, OSError):
+                continue
+
+            def _make_handler(previous: Any, expected_sig: int) -> Any:
+                def _handle(signum: int, frame: Any) -> None:
+                    # ONLY latch .KILL_SWITCH and cancel when a patrol is actually RUNNING (H1!)
+                    active = self._active_task
+                    if active is not None and not active.done():
+                        self._latched = True
+                        self._kill_surface = "signal"
+                        self._kill_reason = f"os_signal_{signum}"
+                        try:
+                            self.settings.kill_switch_file.parent.mkdir(parents=True, exist_ok=True)
+                            self.settings.kill_switch_file.write_text(
+                                f"signal:{signum}:{utc_now_iso()}\n", encoding="utf-8"
+                            )
+                        except OSError:
+                            pass
+                        if self._loop is not None and not self._loop.is_closed():
+                            self._loop.call_soon_threadsafe(active.cancel)
+
+                    # Always chain cleanly to previous (e.g. Uvicorn) handler so Ctrl+C / SIGTERM exits!
+                    if callable(previous):
+                        previous(signum, frame)
+                    elif previous == signal.SIG_DFL and expected_sig == getattr(signal, "SIGINT", 2):
+                        signal.default_int_handler(signum, frame)
+
+                return _handle
+
+            try:
+                signal.signal(sig, _make_handler(prev_handler, sig))
+                self._prev_signal_handlers[sig] = prev_handler
+            except (ValueError, OSError):
+                pass
+
+    def restore_signal_handlers(self) -> None:
+        """Restore original OS signal handlers on server shutdown."""
+        for sig, prev in list(self._prev_signal_handlers.items()):
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+        self._prev_signal_handlers.clear()
+
+    async def wait_active_task_done(self, timeout: float = 1.0) -> None:
+        """Wait briefly during lifespan shutdown so an external signal kill finishes sealing cleanly."""
+        task = self._active_task
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
 
     def reset(self) -> bool:
         """Idempotent reset of the Kill Switch latch (.KILL_SWITCH sentinel + memory flag)."""
@@ -235,16 +275,18 @@ class KillCoordinator:
                 target_run_id = active_id
 
             t0 = time.perf_counter()
+            was_already_latched = self.is_latched
+            safe_reason = self.scrubber.scrub_text(reason)
             self._kill_in_progress = True
             self._latched = True
-            self._kill_reason = reason
+            self._kill_reason = safe_reason
             self._kill_mode = mode
             self._kill_surface = surface
 
             try:
                 self.settings.kill_switch_file.parent.mkdir(parents=True, exist_ok=True)
                 self.settings.kill_switch_file.write_text(
-                    f"{surface}:{mode}:{reason}:{utc_now_iso()}\n",
+                    f"{surface}:{mode}:{safe_reason}:{utc_now_iso()}\n",
                     encoding="utf-8",
                 )
 
@@ -261,10 +303,11 @@ class KillCoordinator:
                 return await self._finalize_locked(
                     target_run_id=target_run_id,
                     mode=mode,
-                    reason=reason,
+                    reason=safe_reason,
                     surface=surface,
                     t0=t0,
                     subprocess_terminated=subprocess_terminated,
+                    revert_latch_on_conflict=not was_already_latched,
                 )
             finally:
                 self._kill_in_progress = False
@@ -318,8 +361,12 @@ class KillCoordinator:
         surface: KillSurface,
         t0: float,
         subprocess_terminated: bool,
+        revert_latch_on_conflict: bool = False,
     ) -> KillTombstoneResponse:
-        rolled_back_item = self._active_item_label
+        safe_reason = self.scrubber.scrub_text(reason)
+        rolled_back_item = (
+            self.scrubber.scrub_text(self._active_item_label) if self._active_item_label else None
+        )
         pre_manifest: str | None = None
         post_manifest: str | None = None
         bit_for_bit: bool | None = None
@@ -333,6 +380,13 @@ class KillCoordinator:
         async with self.commit_mutex:
             if target_run_id:
                 run_row = self.control_store.get_run(target_run_id)
+                # Re-check terminal status INSIDE commit_mutex to eliminate RUN_COMPLETED TOCTOU (H2!)
+                if run_row and run_row["status"] in {"COMPLETED", "FAILED"}:
+                    if revert_latch_on_conflict:
+                        self.reset()
+                    raise KillTargetConflictError(
+                        f"Run '{target_run_id}' already finished ({run_row['status']}) before kill could execute"
+                    )
                 if run_row:
                     pre_manifest = run_row.get("pre_manifest_sha256")
 
@@ -387,12 +441,12 @@ class KillCoordinator:
                     tool_name="kill_switch",
                     summary=(
                         f"Emergency Kill Switch executed ({mode}) in {latency_ms}ms "
-                        f"via {surface}: {reason}"
+                        f"via {surface}: {safe_reason}"
                     ),
                     details={
                         "kill_mode": mode,
                         "kill_surface": surface,
-                        "reason": reason,
+                        "reason": safe_reason,
                         "kill_latency_ms": latency_ms,
                         "rolled_back_item": rolled_back_item,
                         "subprocess_terminated": subprocess_terminated,
@@ -417,7 +471,7 @@ class KillCoordinator:
                 ended_at=utc_now_iso(),
                 items_processed=target_budget.items_done,
                 items_quarantined=target_budget.items_quarantined,
-                kill_reason=reason,
+                kill_reason=safe_reason,
                 kill_surface=surface,
                 kill_mode=mode,
                 kill_latency_ms=latency_ms,

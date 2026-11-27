@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import uuid
@@ -85,7 +86,7 @@ SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 
 def _sanitize_upload_filename(raw_name: str) -> str:
-    """Sanitize uploaded filename and guard against Windows reserved device names (M7)."""
+    """Sanitize uploaded filename and guard against Windows reserved device names (incl. CON.foo.txt, M3)."""
     base = Path(raw_name or "upload.txt").name
     cleaned = SAFE_FILENAME_RE.sub("_", base).strip("._")
     if not cleaned:
@@ -93,7 +94,7 @@ def _sanitize_upload_filename(raw_name: str) -> str:
     p = Path(cleaned)
     stem = p.stem or "upload"
     ext = p.suffix.lower()
-    if stem.lower() in WINDOWS_RESERVED_NAMES:
+    if stem.split(".", 1)[0].lower() in WINDOWS_RESERVED_NAMES:
         stem = f"file_{stem}"
     return f"{stem[:84]}{ext}"
 
@@ -144,6 +145,7 @@ def create_app(
         settings=cfg,
         control_store=control_store,
         audit_registry=audit_registry,
+        scrubber=scrubber,
         regenerate_fn=lambda: regenerate_derived_files(cfg, scrubber),
     )
     kill_coordinator.register_worker_terminator(parser_supervisor.terminate_active)
@@ -196,6 +198,8 @@ def create_app(
         try:
             yield
         finally:
+            await kill_coordinator.wait_active_task_done(timeout=1.0)
+            kill_coordinator.restore_signal_handlers()
             parser_supervisor.close()
 
     app = FastAPI(title="LitSentinel Mission Control API", version=SCHEMA_VERSION, lifespan=lifespan)
@@ -266,41 +270,44 @@ def create_app(
             )
         return x_litsentinel_client
 
-    def _reset_sandbox_storage() -> None:
-        archive_dir = cfg.audit_root / "archived"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        for log_file in cfg.audit_root.glob("run_*.jsonl"):
-            shutil.move(str(log_file), str(archive_dir / log_file.name))
-        audit_registry.clear()
+    async def _reset_sandbox_storage() -> None:
+        # Hold commit_mutex (under run_lock) so concurrent /approvals/decide never collides (M2!)
+        async with kill_coordinator.commit_mutex:
+            archive_dir = cfg.audit_root / "archived"
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            for log_file in cfg.audit_root.glob("run_*.jsonl"):
+                shutil.move(str(log_file), str(archive_dir / log_file.name))
+            audit_registry.clear()
+            sse_broker.clear()
 
-        with db_session(cfg.vault_db_path) as vconn:
-            for tbl in (
-                "claim_relations",
-                "claims",
-                "cited_retraction_alerts",
-                "paper_references",
-                "deadlines",
-                "papers",
-                "artifacts",
+            with db_session(cfg.vault_db_path) as vconn:
+                for tbl in (
+                    "claim_relations",
+                    "claims",
+                    "cited_retraction_alerts",
+                    "paper_references",
+                    "deadlines",
+                    "papers",
+                    "artifacts",
+                ):
+                    vconn.execute(f"DELETE FROM {tbl};")
+            with db_session(cfg.control_db_path) as cconn:
+                for tbl in ("approvals", "patrol_queue", "runs"):
+                    cconn.execute(f"DELETE FROM {tbl};")
+
+            for folder in (
+                cfg.papers_dir,
+                cfg.digest_dir,
+                cfg.outbox_approved_dir,
+                cfg.archive_deleted_dir,
+                cfg.snapshots_root,
             ):
-                vconn.execute(f"DELETE FROM {tbl};")
-        with db_session(cfg.control_db_path) as cconn:
-            for tbl in ("approvals", "patrol_queue", "runs"):
-                cconn.execute(f"DELETE FROM {tbl};")
-
-        for folder in (
-            cfg.papers_dir,
-            cfg.digest_dir,
-            cfg.outbox_approved_dir,
-            cfg.archive_deleted_dir,
-            cfg.snapshots_root,
-        ):
-            if folder.exists():
-                for child in folder.iterdir():
-                    if child.is_file():
-                        child.unlink(missing_ok=True)
-        for single in ("references.bib", "deadlines.ics", "deadlines.md"):
-            (cfg.vault_root / single).unlink(missing_ok=True)
+                if folder.exists():
+                    for child in folder.iterdir():
+                        if child.is_file():
+                            child.unlink(missing_ok=True)
+            for single in ("references.bib", "deadlines.ics", "deadlines.md"):
+                (cfg.vault_root / single).unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
     # Canonical REST Endpoints (SPEC.md §6.2)
@@ -351,7 +358,14 @@ def create_app(
         dest_dir.mkdir(parents=True, exist_ok=True)
         unique_dest = _disambiguate_dest(dest_dir, safe_name)
         dest_path = assert_path_in_jail(unique_dest, cfg.inbox_root)
-        dest_path.write_bytes(content)
+        # Atomic .tmp + os.replace() upload write so files are never observed half-written (Low #4)
+        tmp_upload = dest_path.with_suffix(dest_path.suffix + ".tmp")
+        try:
+            tmp_upload.write_bytes(content)
+            os.replace(tmp_upload, dest_path)
+        except Exception:
+            tmp_upload.unlink(missing_ok=True)
+            raise
 
         return {
             "queued_filename": dest_path.name,
@@ -382,7 +396,7 @@ def create_app(
                         status_code=409,
                         detail="Cannot use fresh=true in live mode or when vault holds live-ingested artifacts",
                     )
-                _reset_sandbox_storage()
+                await _reset_sandbox_storage()
 
             chain, default_provider = detect_provider_chain()
             chosen_provider = default_provider if payload.provider == "auto" else payload.provider
@@ -390,20 +404,20 @@ def create_app(
                 chosen_provider = "deterministic-offline"
 
             run_id = f"patrol_{uuid.uuid4().hex[:10]}"
-            ready_event = asyncio.Event()
+            ready_fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             task = asyncio.create_task(
                 runner.execute_run(
                     run_id=run_id,
                     mode=payload.mode,
                     provider_used=chosen_provider,
                     resuming=False,
-                    ready_event=ready_event,
+                    ready_fut=ready_fut,
                 )
             )
             app.state.background_tasks.add(task)
             task.add_done_callback(app.state.background_tasks.discard)
-            # Wait deterministically until run row + queue + attach_run are live (zero sleep race, C8!)
-            await ready_event.wait()
+            # Propagates any initialization exception immediately instead of returning 200 OK (H3!)
+            await ready_fut
             return PatrolStartResponse(run_id=run_id, status="RUNNING")
 
     @app.post("/api/v1/kill", response_model=KillTombstoneResponse)
@@ -467,7 +481,7 @@ def create_app(
                 if (payload is not None and payload.extend_budget_pct is not None)
                 else (50 if run_row["status"] == "HALTED_BUDGET" else 0)
             )
-            ready_event = asyncio.Event()
+            ready_fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             task = asyncio.create_task(
                 runner.execute_run(
                     run_id=run_id,
@@ -475,12 +489,12 @@ def create_app(
                     provider_used=run_row["provider_used"],
                     resuming=True,
                     extend_budget_pct=extend_pct,
-                    ready_event=ready_event,
+                    ready_fut=ready_fut,
                 )
             )
             app.state.background_tasks.add(task)
             task.add_done_callback(app.state.background_tasks.discard)
-            await ready_event.wait()
+            await ready_fut
             return ResumeResponse(run_id=run_id, status="RUNNING", remaining_items=len(pending))
 
     @app.get("/api/v1/runs", response_model=RunsListResponse)
@@ -732,7 +746,7 @@ def create_app(
                     detail="Sandbox reset is blocked in live mode or when vault contains live-ingested artifacts",
                 )
             kill_coordinator.reset()
-            _reset_sandbox_storage()
+            await _reset_sandbox_storage()
             return {"reset": True, "vault_counts": vault_store.counts()}
 
     # ------------------------------------------------------------------

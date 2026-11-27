@@ -590,7 +590,7 @@ async def test_live_artifact_fresh_guard_kill_guards_and_upload_safety(tmp_path:
     app = create_app(cfg, step_delay_sec=0.02)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
-        # 1. Windows reserved upload name + collision disambiguation (M7)
+        # 1. Windows reserved upload name (incl. multi-dot CON.foo.txt, M3) + collision disambiguation (M7)
         res_con = await client.post(
             "/api/v1/inbox/upload",
             headers={"X-LitSentinel-Client": "ui"},
@@ -599,6 +599,14 @@ async def test_live_artifact_fresh_guard_kill_guards_and_upload_safety(tmp_path:
         assert res_con.status_code == 200
         name1 = res_con.json()["queued_filename"]
         assert name1.lower() == "file_con.txt"
+
+        res_multidot = await client.post(
+            "/api/v1/inbox/upload",
+            headers={"X-LitSentinel-Client": "ui"},
+            files={"file": ("CON.foo.txt", b"multidot memo", "text/plain")},
+        )
+        assert res_multidot.status_code == 200
+        assert res_multidot.json()["queued_filename"].lower().startswith("file_con.foo")
 
         res_dup = await client.post(
             "/api/v1/inbox/upload",

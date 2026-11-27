@@ -53,6 +53,12 @@ class SSEBroker:
         self._last_audit_seq: dict[str, int] = defaultdict(lambda: -1)
         self._terminal_payloads: dict[str, dict[str, Any]] = {}
 
+    def clear(self) -> None:
+        """Clear cached run snapshots, cursors, and terminal payloads on sandbox reset (M2)."""
+        self._snapshots.clear()
+        self._last_audit_seq.clear()
+        self._terminal_payloads.clear()
+
     def init_run_state(
         self,
         run_id: str,
@@ -130,12 +136,14 @@ class SSEBroker:
             except asyncio.QueueFull:
                 overflowed.append(queue)
 
-        # Cleanly close slow subscribers so EventSource reconnects with Last-Event-ID (M5)
+        # Drain slow subscribers immediately and push ONLY _CLOSE_SENTINEL so EventSource
+        # reconnects cleanly via Last-Event-ID with ZERO gapped delivery (M4!)
         for q in overflowed:
-            if q in self._subscribers[run_id]:
+            if q in self._subscribers.get(run_id, []):
                 self._subscribers[run_id].remove(q)
             try:
-                q.get_nowait()
+                while not q.empty():
+                    q.get_nowait()
                 q.put_nowait(_CLOSE_SENTINEL)
             except Exception:
                 pass
@@ -214,5 +222,9 @@ class SSEBroker:
                         return
                     yield format_sse(event, data, event_id=cursor_id)
         finally:
-            if queue in self._subscribers.get(run_id, []):
-                self._subscribers[run_id].remove(queue)
+            subs = self._subscribers.get(run_id)
+            if subs is not None:
+                if queue in subs:
+                    subs.remove(queue)
+                if not subs:
+                    self._subscribers.pop(run_id, None)
