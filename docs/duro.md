@@ -38,14 +38,14 @@
 - [x] Live arXiv + RSS + local watch-folder connectors + all **9 seeded `sandbox_inbox/` fixtures** (`01_clean_baseline_paper.pdf` cites Baseline Study B by title+author+year only with NO DOI; Scenario 4 uses **ICML 2027**: `Feb 4, 2027` vs `Jan 28, 2027`!).
 - [x] **Verify:** Adversarial tests confirm PDF bombs terminate `<250ms`, hidden `3 Tr`/luminance spans strip accurately, SSRF blocks private/CGNAT/IPv6/redirect targets while live HTTPS TLS succeeds.
 
-### [ ] D3 — Forensic Oracles, Zero-Download Retrieval & Conflict Engine (`feat/d3-forensic-integrity`, H20–H34)
-- [ ] Compact `<500 KB` bundled SQLite table (`data/retraction_index.db`) with indexed **`(doi)` AND `(title_norm, first_author_norm)`** columns so `resolve_paper_metadata(title, author)` works **100% air-gapped offline** + live Crossref & OpenAlex APIs + optional `litsentinel sync-rw` CLI.
-- [ ] Zero-Trust Oracle Provenance enforcement (only Tier-0 oracle responses can mutate `papers.retraction_status`).
-- [ ] Paper retraction check + cited-reference zombie radar + retroactive `query_vault_citations(doi, title_norm, author_norm)` matching `paper_references` + **Blast Radius** join (`cited_retraction_alerts → paper_references → papers → claims`) surfaced in `GET /api/v1/vault/overview`.
-- [ ] Deterministic `QuoteVerifier` (normalizes whitespace/hyphens, drops unverifiable claims and logs rejections).
-- [ ] Zero-download pure-Python/NumPy **BM25 + TF-IDF cosine** vault claim retriever (`<10ms` startup, 0 MB download; optional `fastembed` in `requirements-embeddings.txt`).
-- [ ] Normalized + fuzzy (`>= 0.72` Jaccard/Levenshtein) `DeadlineConflictDetector` mapping `(canonical_event_slug, venue_acronym, year, deadline_type)` → `CONFLICT_NEEDS_REVIEW` / `ANOMALOUS_DATE_NEEDS_REVIEW`.
-- [ ] **Verify:** Tests confirm offline & online retroactive title/author zombie-citation match (`01` + `02`), Blast Radius count, contradicting claims, and fuzzy ICML 2027 deadline collision (`04` + `05`).
+### [x] D3 — Forensic Oracles, Zero-Download Retrieval & Conflict Engine (`feat/d3-forensic-integrity`, H20–H34)
+- [x] Compact `<500 KB` bundled SQLite table (`data/retraction_index.db`) with indexed **`(doi)` AND `(title_norm, first_author_norm)`** columns so `resolve_paper_metadata(title, author)` works **100% air-gapped offline** + live Crossref & OpenAlex APIs + optional `litsentinel sync-rw` CLI.
+- [x] Zero-Trust Oracle Provenance enforcement (only Tier-0 oracle responses can mutate `papers.retraction_status`).
+- [x] Paper retraction check + cited-reference zombie radar + retroactive `query_vault_citations(doi, title_norm, author_norm)` matching `paper_references` + **Blast Radius** join (`cited_retraction_alerts → paper_references → papers → claims`) surfaced in `GET /api/v1/vault/overview`.
+- [x] Deterministic `QuoteVerifier` (normalizes whitespace/hyphens, drops unverifiable claims and logs rejections).
+- [x] Zero-download pure-Python/NumPy **BM25 + TF-IDF cosine** vault claim retriever (`<10ms` startup, 0 MB download; optional `fastembed` in `requirements-embeddings.txt`).
+- [x] Normalized + fuzzy (`>= 0.72` Jaccard/Levenshtein) `DeadlineConflictDetector` mapping `(canonical_event_slug, venue_acronym, year, deadline_type)` → `CONFLICT_NEEDS_REVIEW` / `ANOMALOUS_DATE_NEEDS_REVIEW`.
+- [x] **Verify:** Tests confirm offline & online retroactive title/author zombie-citation match (`01` + `02`), Blast Radius count, contradicting claims, and fuzzy ICML 2027 deadline collision (`04` + `05`).
 
 ### [ ] D4 — Bounded ReAct Agent, Atomic Escaped Writers & CLI (`feat/d4-react-vault-cli`, H34–H44)
 - [ ] Unified ~80-line async `httpx` OpenAI-compatible Chat Completions client (Gemini → Groq → Ollama on separate trusted client, automatic 429/5xx failover + 1-shot schema repair + `<50ms` cancellation).
