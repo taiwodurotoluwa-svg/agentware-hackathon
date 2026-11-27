@@ -36,16 +36,27 @@
 
 ---
 
+## Senior Frontend Guardrails (7 Real Pitfalls to Dodge in `P1–P6`)
+1. **Keep the Sticky Topbar Lean (Zero `1280px` Wrap):** Keep the pinned header to **5 crisp groups** (`Wordmark` · `4 Tabs` · `State Pill` · `Run Patrol →` · `EMERGENCY KILL`). Place operational knobs (`Mode`, `Provider Badge`, `Policy Inspector`, `Reset Sandbox`, `Judge Dropzone`) in a sleek secondary sub-bar inside the **Mission Control** tab so laptops never wrap or squash the Kill Switch.
+2. **True Single-Action Kill Switch:** The crimson **`EMERGENCY KILL`** button MUST fire immediately on **1 click** (zero confirmation modal, fires `halt_keep_checkpoints` in `<50ms`). Put **`Kill & Rollback (Bit-for-Bit)`** on a tiny split-button caret (`▾`) or pre-armed toggle beside it—never hide instant kill behind a 2-click dropdown.
+3. **Surgical DOM Patching (Protect 60fps Animations):** Mount static shells (Topbar, Pipeline Rail, Budget Gauges) **once** and patch only individual text nodes or CSSOM vars (`--pct`, `--progress`) in-place. Never full-re-render a container on rapid SSE ticks (or hover wipes, scroll position, and open accordions will snap shut!). Store open accordion IDs in a `Set` inside `store.js`.
+4. **Discard Stale Async Fetches:** Use an `AbortController` (or monotonic `fetchGen` counter) per section in `api.js` when handling `vault_updated` bursts so a slow earlier REST response can never overwrite fresher data.
+5. **Filename XSS & Running-State Guard on Judge Dropzone:** Judges can upload files literally named `<img src=x onerror=alert(1)>.pdf` — ALWAYS render `file.name` via `textContent`. Enforce client-side `<= 20 MB` + allowed extension check with clean inline feedback, and lock the dropzone while `status === 'RUNNING'`.
+6. **Zero Missing Glyphs Offline:** Use `createElementNS` inline Lucide SVGs for ALL UI symbols (checkmarks, warnings, arrows) instead of Unicode dingbats, and make sure minimal `.woff2` subsets include Basic Latin + General Punctuation (`—`, `…`, `·`).
+7. **90/10 Dark-Accent Restraint:** Keep **~85–90% of the viewport bright matte light paper** (`#F5F6F8` / `#FFFFFF`), reserving obsidian (`#0B0D12`) for **2–3 intentional high-contrast focal moments** (e.g., primary pill CTA, Cryptographic Tombstone Receipt spotlight panel, footer) so the page stays cohesive and never turns "zebra-striped".
+
+---
+
 ## Milestones & Acceptance Checklists
 
 ### [ ] P1 — "Swiss Forensic Daylight" Design System, Kinetic Primitives & Safe Shell (`feat/p1-daylight-security-shell`, H0–H8)
 - [ ] `frontend/index.html` semantic shell (4 clean top-level tabs + top `2px` progress rail) + `frontend/fonts/` self-hosted `.woff2` subsets + `frontend/css/styles.css` Light-Mode-First design tokens (WCAG-AA pill `-ink` tokens + optional `--bg-obsidian` accent surface), dual easing curves (`--ease-out`/`--ease-spring`), hairline keylines, `color-mix` pastel washes, beveled squircles, `.btn-pill` wipe+arrow-loop, `inert`-safe CSS Grid accordion utility, pure-CSS dot-grid, and `prefers-reduced-motion`.
 - [ ] `js/dom.js`: safe `el(tag, props, children)` helper (strictly rejects `on*`, `style`, `srcdoc`, `innerHTML`) + `safeUrl(u)` + crisp inline Lucide SVG icon helper built strictly with **`document.createElementNS('http://www.w3.org/2000/svg', ...)`** *(note: `document.createElement('svg')` won't render, and never use `innerHTML`!)*.
-- [ ] `js/store.js`: ~60-line central reactive Pub/Sub store with `requestAnimationFrame` batching.
-- [ ] `js/api.js`: typed REST client using **relative `/api/v1/...` paths** for all §6.2 endpoints (automatically attaches `X-LitSentinel-Client: ui` + `Content-Type: application/json`, sends `{}` on bodyless POSTs, supports multipart `/inbox/upload`, cleanly surfaces `409 Conflict` / `423 Locked`).
+- [ ] `js/store.js`: ~60-line central reactive Pub/Sub store with `requestAnimationFrame` batching + persistent `openAccordions` Set (surgical DOM patching — no full container re-renders on SSE ticks!).
+- [ ] `js/api.js`: typed REST client using **relative `/api/v1/...` paths** + per-section `AbortController` / stale-response guard for all §6.2 endpoints (automatically attaches `X-LitSentinel-Client: ui` + `Content-Type: application/json`, sends `{}` on bodyless POSTs, supports multipart `/inbox/upload`, cleanly surfaces `409 Conflict` / `423 Locked`).
 - [ ] `js/sse.js`: resilient `EventSource` client using relative `/api/v1/runs/{run_id}/stream` + `after_seq`, handling all 6 SSE events (`snapshot`, `stage`, `audit`, `budget`, `vault_updated`, `terminal`), immediately calling `es.close()` on `terminal`, and gracefully falling back to REST polling.
-- [ ] Sticky **Mission Command Bar**: `LitSentinel` wordmark, animated Agent State Pill with cycling stage squircle, Active Provider Badge (`Gemini`/`Groq`/`Ollama`/`Deterministic-Offline`), Mode Selector (`Sandbox`/`Trap Pack`/`Live`), **Policy & Watchlist Inspector** drawer toggle (`GET /api/v1/policy`, *"Locked During Patrol — Tier-2 Protected"*), `Reset Sandbox`, `.btn-pill` **`Run Patrol →`** CTA, and unmistakable tactile **Two-Mode EMERGENCY KILL SWITCH** with global **`Alt+Shift+K`** keyboard chord (`<kbd>Alt+Shift+K</kbd>` hint inside button, wired in `main.js`). *(Do NOT add the Sound Equalizer button in P1 — add only in P6 if `motion.js` ships.)*
-- [ ] **Verify:** Boots cleanly on both `localhost:8000` and `127.0.0.1:8000` with 0 console/CSP errors; Light-Mode contrast passes WCAG AA.
+- [ ] Lean Sticky **Top Command Bar** (`LitSentinel` wordmark, 4 top-level tabs, animated Agent State Pill with cycling stage squircle, `.btn-pill` **`Run Patrol →`** CTA, and **true 1-click EMERGENCY KILL SWITCH** with `<kbd>Alt+Shift+K</kbd>` chord + split caret for `Kill & Rollback`) + **Mission Control Sub-Bar** (Active Provider Badge, Mode Selector, **Policy & Watchlist Inspector** toggle, `Reset Sandbox`). *(Do NOT add the Sound Equalizer button in P1 — add only in P6 if `motion.js` ships.)*
+- [ ] **Verify:** Boots cleanly at `1280px` & `1440px` on both `localhost:8000` and `127.0.0.1:8000` with 0 console/CSP errors; Light-Mode contrast passes WCAG AA.
 
 ### [ ] P2 — Live Patrol Telemetry Connected to D1 Server (`feat/p2-live-sse-mission`, H8–H18 — **H12 Live Sync!**)
 - [ ] **H12 Sync:** Connect directly to DuroT's live D1 FastAPI/SSE server (no static JSON mock cliff!).
