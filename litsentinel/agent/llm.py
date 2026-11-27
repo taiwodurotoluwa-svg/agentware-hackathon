@@ -23,7 +23,7 @@ import httpx
 from litsentinel.pricing import estimate_cost_usd
 
 PROVIDER_DEFAULTS: dict[str, tuple[str, str]] = {
-    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite"),
     "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
     "ollama": ("http://localhost:11434/v1", "llama3.2"),
 }
