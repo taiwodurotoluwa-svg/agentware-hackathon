@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from litsentinel.config import (
     load_watchlist,
     to_posix_rel,
 )
+from litsentinel.fs import atomic_write_bytes, atomic_write_text
 from litsentinel.ingest.supervisor import ParserSupervisor
 from litsentinel.models import (
     ApprovalDecideRequest,
@@ -56,7 +58,7 @@ from litsentinel.security.policy import (
     sanitize_citekey,
 )
 from litsentinel.security.scrubber import SecretScrubber
-from litsentinel.sim_runner import SimulatedPatrolRunner, atomic_write_text, regenerate_derived_files
+from litsentinel.sim_runner import SimulatedPatrolRunner, regenerate_derived_files
 from litsentinel.sse import SSEBroker
 from litsentinel.vault.db import ControlStore, VaultStore, db_session, init_databases
 
@@ -117,7 +119,9 @@ def _validate_upload_magic(ext: str, content: bytes) -> None:
         raise HTTPException(status_code=400, detail="Invalid PDF header (missing %PDF- magic bytes)")
     if ext in {".txt", ".vtt", ".srt", ".json", ".html", ".htm"}:
         try:
-            content[:4096].decode("utf-8", errors="strict")
+            # Incremental decoder avoids splitting multi-byte UTF-8 chars across the 4096-byte boundary (2F!)
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+            decoder.decode(content[:4096], final=(len(content) <= 4096))
         except UnicodeDecodeError:
             raise HTTPException(status_code=400, detail=f"File with extension {ext} must be valid UTF-8")
 
@@ -199,6 +203,12 @@ def create_app(
             yield
         finally:
             await kill_coordinator.wait_active_task_done(timeout=1.0)
+            # Cancel and drain any remaining background tasks before closing warm worker (3.5)
+            pending_bg = [t for t in list(app.state.background_tasks) if not t.done()]
+            for t in pending_bg:
+                t.cancel()
+            if pending_bg:
+                await asyncio.gather(*pending_bg, return_exceptions=True)
             kill_coordinator.restore_signal_handlers()
             parser_supervisor.close()
 
@@ -301,6 +311,7 @@ def create_app(
                 cfg.outbox_approved_dir,
                 cfg.archive_deleted_dir,
                 cfg.snapshots_root,
+                cfg.quarantine_root,
             ):
                 if folder.exists():
                     for child in folder.iterdir():
@@ -336,9 +347,6 @@ def create_app(
         file: UploadFile = File(...),
         _client: str = Depends(require_upload_csrf),
     ) -> dict[str, Any]:
-        if kill_coordinator.active_run_id is not None:
-            raise HTTPException(status_code=409, detail="Cannot upload while a patrol is RUNNING")
-
         safe_name = _sanitize_upload_filename(file.filename or "upload.txt")
         ext = Path(safe_name).suffix.lower()
         if ext not in ALLOWED_UPLOAD_EXTS:
@@ -354,18 +362,16 @@ def create_app(
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
         _validate_upload_magic(ext, content)
-        dest_dir = cfg.inbox_root / "uploads"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        unique_dest = _disambiguate_dest(dest_dir, safe_name)
-        dest_path = assert_path_in_jail(unique_dest, cfg.inbox_root)
-        # Atomic .tmp + os.replace() upload write so files are never observed half-written (Low #4)
-        tmp_upload = dest_path.with_suffix(dest_path.suffix + ".tmp")
-        try:
-            tmp_upload.write_bytes(content)
-            os.replace(tmp_upload, dest_path)
-        except Exception:
-            tmp_upload.unlink(missing_ok=True)
-            raise
+        # Guard active-run check & atomic file placement under app.state.run_lock (3.5)
+        async with app.state.run_lock:
+            if kill_coordinator.active_run_id is not None:
+                raise HTTPException(status_code=409, detail="Cannot upload while a patrol is RUNNING")
+
+            dest_dir = cfg.inbox_root / "uploads"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            unique_dest = _disambiguate_dest(dest_dir, safe_name)
+            dest_path = assert_path_in_jail(unique_dest, cfg.inbox_root)
+            atomic_write_bytes(dest_path, content)
 
         return {
             "queued_filename": dest_path.name,
@@ -416,8 +422,12 @@ def create_app(
             )
             app.state.background_tasks.add(task)
             task.add_done_callback(app.state.background_tasks.discard)
-            # Propagates any initialization exception immediately instead of returning 200 OK (H3!)
-            await ready_fut
+            # Wait on BOTH ready_fut and task so run_lock can NEVER deadlock if task exits early (1E!)
+            await asyncio.wait({ready_fut, task}, return_when=asyncio.FIRST_COMPLETED)
+            if ready_fut.done():
+                ready_fut.result()
+            elif task.done() and not task.cancelled() and task.exception() is not None:
+                raise task.exception()  # type: ignore[misc]
             return PatrolStartResponse(run_id=run_id, status="RUNNING")
 
     @app.post("/api/v1/kill", response_model=KillTombstoneResponse)
@@ -494,7 +504,11 @@ def create_app(
             )
             app.state.background_tasks.add(task)
             task.add_done_callback(app.state.background_tasks.discard)
-            await ready_fut
+            await asyncio.wait({ready_fut, task}, return_when=asyncio.FIRST_COMPLETED)
+            if ready_fut.done():
+                ready_fut.result()
+            elif task.done() and not task.cancelled() and task.exception() is not None:
+                raise task.exception()  # type: ignore[misc]
             return ResumeResponse(run_id=run_id, status="RUNNING", remaining_items=len(pending))
 
     @app.get("/api/v1/runs", response_model=RunsListResponse)
@@ -505,12 +519,19 @@ def create_app(
         runs, total = control_store.list_runs(limit=limit, offset=offset)
         return RunsListResponse(runs=scrubber.scrub_obj(runs), total=total)
 
+    def _jailed_audit_path(run_row: dict[str, Any]) -> Path:
+        raw_rel = str(run_row.get("audit_log_path") or "")
+        try:
+            return assert_path_in_jail(cfg.project_root / raw_rel, cfg.audit_root)
+        except PolicyDeniedError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/v1/runs/{run_id}/audit")
     async def get_run_audit(run_id: str) -> list[dict[str, Any]]:
         run_row = control_store.get_run(run_id)
         if not run_row:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
-        log_path = cfg.project_root / run_row["audit_log_path"]
+        log_path = _jailed_audit_path(run_row)
         return scrubber.scrub_obj(read_audit_entries(log_path))
 
     @app.get("/api/v1/runs/{run_id}/audit/verify", response_model=AuditVerifyResponse)
@@ -521,7 +542,7 @@ def create_app(
         run_row = control_store.get_run(run_id)
         if not run_row:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
-        log_path = cfg.project_root / run_row["audit_log_path"]
+        log_path = _jailed_audit_path(run_row)
         return verify_audit_log(log_path, simulate_tamper_seq=simulate_tamper_seq)
 
     @app.get("/api/v1/runs/{run_id}/stream")
@@ -540,7 +561,7 @@ def create_app(
         elif last_event_id is not None and last_event_id.strip().isdigit():
             cursor = int(last_event_id.strip())
 
-        log_path = cfg.project_root / run_row["audit_log_path"]
+        log_path = _jailed_audit_path(run_row)
         fallback_snap = {
             "run_id": run_id,
             "run_status": run_row["status"],
@@ -698,7 +719,7 @@ def create_app(
             audit_seq: int | None = None
             run_row = control_store.get_run(appr["run_id"])
             if run_row and run_row.get("audit_log_path"):
-                log_path = cfg.project_root / run_row["audit_log_path"]
+                log_path = _jailed_audit_path(run_row)
                 chain = await audit_registry.get_or_open(appr["run_id"], log_path)
                 event_type = "APPROVAL_EXECUTED" if payload.decision == "APPROVE" else "APPROVAL_REJECTED"
                 entry = await chain.append(
@@ -761,7 +782,7 @@ def create_app(
                 "service": "LitSentinel Backend API",
                 "schema_version": SCHEMA_VERSION,
                 "frontend_mounted": False,
-                "docs_url": "/docs",
+                "openapi_url": "/openapi.json",
                 "health_url": "/api/v1/health",
             }
 

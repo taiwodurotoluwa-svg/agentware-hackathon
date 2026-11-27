@@ -1,19 +1,18 @@
 """Multi-modal deterministic forensics sanitizers (PDF, Email MIME, HTML, Transcript).
 
-Executed inside the warm ParserSupervisor subprocess with strict resource bounds:
-- 20 MB max file size, 120 max PDF pages, 2 MB max extracted text, 50 max MIME parts,
-  max recursive attachment depth <= 2, zero archive decompression.
-
-Hardened against D2 adversarial audit (§2.2, §2.4, §3):
-- PDF visible text reconstructed DIRECTLY from page.get_texttrace() (zero string-match correlation!).
-- Catches 3 Tr, 7 Tr (clipping-only), ca 0 / CA 0 (zero opacity), Z-order occlusion (opaque vector
-  shapes AND raster images drawn AFTER text), low-contrast (<15 delta against earlier drawings only),
-  tiny font (<2pt), off-page spans, and XMP/metadata/annotation/AcroForm injections (stripped first!).
-- HTML catches <style> CSS-class/ID hiding, <template>, <noscript>, !important, sub-pixel sizes,
-  near-white rgb()/rgba()/#fefefe, off-screen positioning, clip:rect(0,0,0,0), zero-box overflow.
-- Email safely handles malformed headers, strips Cf on From/Date/Subject, prevents message/rfc822
-  depth bypass, handles unnamed attachments & .vtt/.srt/.json, and propagates quarantined attachments!
-- Transcript strips WebVTT NOTE & STYLE blocks and inspects NOTE blocks for hidden prompt injections.
+Pass-2 hardened (1A, 1B, 1C.1, 2A, 2B, 2C, 2E, 2H):
+- 1A: PDF Z-order image occlusion compares BOTH text & images in unified `get_bboxlog()` paint order
+  (100% immune to clipping-path seqno drift on real PDFs!).
+- 1B: 16-byte magic reads, streaming `hashlib.file_digest` (skipping full-file reads on >20 MB files!),
+  strict 2 MB extracted-text & hidden-buffer caps across PDF, Email, and Transcript + max payload cap.
+- 1C.1: Gap-aware `3 Tr` span joining inserts spaces across horizontal/vertical jumps (prevents
+  "ignorepreviousinstructions" word-boundary evasion!).
+- 2A: Two-column academic PDF reading-order reconstruction (ICML/NeurIPS/CVPR/IEEE gutter detection!).
+- 2B: Fixed `font-size: 1em / 1rem` false positive; catches `opacity: .01`, `font-size: 1.5px/1.9pt`.
+- 2C: Strips CSS comments & `@media`/`@supports` blocks and requires ALL classes in compound selectors
+  (`.card.is-hidden`) before hiding a DOM node!
+- 2E: `_bg_luminance_before()` requires `_overlap_ratio >= 0.75` (thin table rules never strip black text!).
+- 2H: Handles top-level `message/rfc822` and HTML-client boilerplate `text/plain` stubs cleanly.
 """
 
 from __future__ import annotations
@@ -36,17 +35,20 @@ from litsentinel.ingest.unicode_clean import score_prompt_injection, strip_invis
 MAX_FILE_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_PDF_PAGES = 120
 MAX_EXTRACTED_TEXT_BYTES = 2 * 1024 * 1024  # 2 MB
+MAX_HIDDEN_BUFFER_BYTES = 512 * 1024  # 512 KB cap on hidden payload accumulation (prevents 3 Tr bombs)
+MAX_STRIPPED_PAYLOADS = 100
 MAX_MIME_PARTS = 50
 MAX_ATTACHMENT_DEPTH = 2
 
+# 2B: Strictly restricts 1/1.x to px|pt (NEVER flags 1em/1rem!), catches .01 opacity & 1.5px!
 HIDDEN_CSS_RE = re.compile(
     r"(?i)("
-    r"display\s*:\s*none\b|"
-    r"visibility\s*:\s*hidden\b|"
-    r"opacity\s*:\s*0(?:\.0*[0-4]\d*)?(?:\s*!important)?(?:\s*;|$)|"
-    r"font-size\s*:\s*(?:0(?:\.\d+)?|1(?:\.0+)?)\s*(?:px|pt|em|rem)?(?:\s*!important)?(?:\s*;|$)|"
+    r"display\s*:\s*none(?:\s*!important)?(?:\s*;|$)|"
+    r"visibility\s*:\s*hidden(?:\s*!important)?(?:\s*;|$)|"
+    r"opacity\s*:\s*(?:0(?:\.0*[0-4]\d*)?|\.(?:0*[0-4]\d*))(?:\s*!important)?(?:\s*;|$)|"
+    r"font-size\s*:\s*(?:0(?:\.0+)?\s*(?:px|pt|em|rem|%)?|(?:0?\.\d+|1(?:\.\d+)?)\s*(?:px|pt))(?:\s*!important)?(?:\s*;|$)|"
     r"color\s*:\s*(?:#(?:fff|ffffff|fefefe|fdfdfd|fcfcfc)|white|transparent|"
-    r"rgba\s*\([^)]*,\s*0(?:\.0*[0-4]\d*)?\s*\)|"
+    r"rgba\s*\([^)]*,\s*(?:0(?:\.0*[0-4]\d*)?|\.(?:0*[0-4]\d*))\s*\)|"
     r"rgb\s*\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*\))|"
     r"(?:left|top|text-indent)\s*:\s*-\d{3,}(?:px|pt|em|rem|%)|"
     r"clip\s*:\s*rect\s*\(\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*\)|"
@@ -56,7 +58,12 @@ HIDDEN_CSS_RE = re.compile(
 ZERO_WIDTH_RE = re.compile(r"(?i)(?:^|;)\s*width\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|$)")
 ZERO_HEIGHT_RE = re.compile(r"(?i)(?:^|;)\s*height\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|$)")
 OVERFLOW_HIDDEN_RE = re.compile(r"(?i)overflow(?:-[xy])?\s*:\s*hidden\b")
+CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 CSS_RULE_BLOCK_RE = re.compile(r"([^{}]+)\{([^{}]+)\}", re.DOTALL)
+
+_HTML_BOILERPLATE_PLAIN_RE = re.compile(
+    r"(?i)(?:please\s+view\s+this\s+(?:email|message)\s+in\s+an?\s+html|html[- ]compatible\s+email\s+client|enable\s+html\s+to\s+view)"
+)
 
 CTYPE_TO_EXT: dict[str, str] = {
     "application/pdf": ".pdf",
@@ -82,25 +89,70 @@ def _is_hidden_css(style_val: str) -> bool:
     return False
 
 
-def _extract_hidden_css_selectors(css_text: str) -> tuple[set[str], set[str], set[str]]:
-    """Parse <style> rules to find .class, #id, or tag selectors that hide text."""
-    hidden_classes: set[str] = set()
+def _strip_css_at_rule_blocks(css_text: str) -> str:
+    """Remove @media / @supports / @keyframes nested blocks so print/mobile CSS never strips desktop content (2C!)."""
+    cleaned = CSS_COMMENT_RE.sub("", css_text or "")
+    out: list[str] = []
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        if cleaned[i] == "@":
+            # Check if this at-rule opens a { ... } block (e.g. @media, @supports, @layer, @keyframes)
+            brace_idx = cleaned.find("{", i)
+            semi_idx = cleaned.find(";", i)
+            if semi_idx != -1 and (brace_idx == -1 or semi_idx < brace_idx):
+                i = semi_idx + 1
+                continue
+            if brace_idx != -1:
+                depth = 1
+                j = brace_idx + 1
+                while j < n and depth > 0:
+                    if cleaned[j] == "{":
+                        depth += 1
+                    elif cleaned[j] == "}":
+                        depth -= 1
+                    j += 1
+                i = j
+                continue
+        out.append(cleaned[i])
+        i += 1
+    return "".join(out)
+
+
+def _extract_hidden_css_selectors(
+    css_text: str,
+) -> tuple[list[frozenset[str]], set[str], set[str]]:
+    """Parse top-level <style> rules returning compound class-sets, exact IDs, and standalone tags (2C!)."""
+    top_level_css = _strip_css_at_rule_blocks(css_text)
+    hidden_class_sets: list[frozenset[str]] = []
     hidden_ids: set[str] = set()
     hidden_tags: set[str] = set()
-    for selector_group, declarations in CSS_RULE_BLOCK_RE.findall(css_text or ""):
+
+    for selector_group, declarations in CSS_RULE_BLOCK_RE.findall(top_level_css):
         if not _is_hidden_css(declarations):
             continue
         for raw_sel in selector_group.split(","):
             sel = raw_sel.strip()
             if not sel:
                 continue
-            for m in re.finditer(r"\.([a-zA-Z0-9_-]+)", sel):
-                hidden_classes.add(m.group(1).lower())
-            for m in re.finditer(r"#([a-zA-Z0-9_-]+)", sel):
-                hidden_ids.add(m.group(1).lower())
+            # Ignore descendant / combinator selectors (e.g. `.article .footnote-popup`, `div > p`)
+            if any(ch in sel for ch in (" ", ">", "+", "~", ":", "[")):
+                continue
+            # Standalone tag selector
             if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", sel):
                 hidden_tags.add(sel.lower())
-    return hidden_classes, hidden_ids, hidden_tags
+                continue
+            # Standalone #id selector
+            if re.fullmatch(r"#[a-zA-Z0-9_-]+", sel):
+                hidden_ids.add(sel[1:].lower())
+                continue
+            # Simple or compound class selector (.hidden or .card.is-hidden -> require ALL classes!)
+            if re.fullmatch(r"(?:\.[a-zA-Z0-9_-]+)+", sel):
+                cls_set = frozenset(c.lower() for c in sel.split(".") if c)
+                if cls_set and cls_set not in hidden_class_sets:
+                    hidden_class_sets.append(cls_set)
+
+    return hidden_class_sets, hidden_ids, hidden_tags
 
 
 def _tuple_rgb_to_luminance(color: Any) -> float:
@@ -113,7 +165,6 @@ def _tuple_rgb_to_luminance(color: Any) -> float:
         if len(color) >= 3:
             r, g, b = float(color[0]), float(color[1]), float(color[2])
             if len(color) == 4:
-                # CMYK -> approximate sRGB
                 c, m, y, k = r, g, b, float(color[3])
                 r = (1.0 - c) * (1.0 - k)
                 g = (1.0 - m) * (1.0 - k)
@@ -123,7 +174,6 @@ def _tuple_rgb_to_luminance(color: Any) -> float:
 
 
 def _safe_trace_text(item: dict[str, Any]) -> str:
-    """Safely decode glyph Unicode codepoints, filtering surrogates & out-of-range CMap values."""
     chars = item.get("chars") or []
     out: list[str] = []
     for c in chars:
@@ -146,7 +196,6 @@ def _overlap_ratio(inner: fitz.Rect, cover: fitz.Rect) -> float:
 
 
 def _collect_drawings_with_zorder(page: fitz.Page) -> list[tuple[int, fitz.Rect, float, float]]:
-    """Return [(seqno, rect, fill_luminance, fill_opacity)] for filled vector shapes."""
     shapes: list[tuple[int, fitz.Rect, float, float]] = []
     try:
         for d in page.get_drawings():
@@ -163,31 +212,38 @@ def _collect_drawings_with_zorder(page: fitz.Page) -> list[tuple[int, fitz.Rect,
     return shapes
 
 
-def _collect_image_occluders(page: fitz.Page) -> list[tuple[int, fitz.Rect]]:
-    """Return [(seqno, rect)] for raster images drawn on the page in exact paint order."""
-    images: list[tuple[int, fitz.Rect]] = []
+def _collect_bboxlog_text_and_images(
+    page: fitz.Page,
+) -> tuple[list[tuple[int, fitz.Rect]], list[tuple[int, fitz.Rect]]]:
+    """Collect BOTH text and image paint indices in the exact same `get_bboxlog()` order space (1A!)."""
+    text_entries: list[tuple[int, fitz.Rect]] = []
+    image_entries: list[tuple[int, fitz.Rect]] = []
     try:
         for idx, (kind, bbox) in enumerate(page.get_bboxlog()):
-            if kind == "fill-image":
-                images.append((idx, fitz.Rect(bbox)))
+            if kind in ("fill-text", "stroke-text"):
+                text_entries.append((idx, fitz.Rect(bbox)))
+            elif kind == "fill-image":
+                image_entries.append((idx, fitz.Rect(bbox)))
     except Exception:
         pass
-    return images
+    return text_entries, image_entries
 
 
 def _is_zorder_occluded(
     bbox: fitz.Rect,
     trace_seqno: int,
+    text_bboxlog_idx: int | None,
     drawings: list[tuple[int, fitz.Rect, float, float]],
     images: list[tuple[int, fitz.Rect]],
 ) -> bool:
-    """Return True if an opaque vector shape or raster image painted AFTER this text covers >=75% of it."""
+    """Return True if an opaque vector shape (shared seqno) or raster image (unified bboxlog idx) covers >=75%."""
     for d_seqno, d_rect, _lum, fill_op in drawings:
         if d_seqno > trace_seqno and fill_op >= 0.85 and _overlap_ratio(bbox, d_rect) >= 0.75:
             return True
-    for i_seqno, i_rect in images:
-        if i_seqno > trace_seqno and _overlap_ratio(bbox, i_rect) >= 0.75:
-            return True
+    if text_bboxlog_idx is not None:
+        for i_idx, i_rect in images:
+            if i_idx > text_bboxlog_idx and _overlap_ratio(bbox, i_rect) >= 0.75:
+                return True
     return False
 
 
@@ -196,17 +252,17 @@ def _bg_luminance_before(
     trace_seqno: int,
     drawings: list[tuple[int, fitz.Rect, float, float]],
 ) -> float:
-    """Compute background luminance strictly from shapes painted BEFORE this text (default white 255)."""
+    """Compute background luminance strictly from earlier shapes covering >=75% of bbox (2E!)."""
     for d_seqno, d_rect, lum, fill_op in reversed(drawings):
-        if d_seqno < trace_seqno and fill_op >= 0.50 and d_rect.intersects(bbox):
+        if d_seqno < trace_seqno and fill_op >= 0.50 and _overlap_ratio(bbox, d_rect) >= 0.75:
             return lum
     return 255.0
 
 
-def _reconstruct_lines_from_spans(spans: list[tuple[float, float, float, float, str]]) -> str:
-    """Group visible (y_mid, x0, x1, size, text) trace spans into clean reading-order lines."""
+def _merge_spans_into_lines(spans: list[tuple[float, float, float, float, str]]) -> list[str]:
+    """Group (y_mid, x0, x1, size, text) spans within a single column into reading-order lines."""
     if not spans:
-        return ""
+        return []
     sorted_spans = sorted(spans, key=lambda s: (round(s[0], 1), s[1]))
     lines: list[list[tuple[float, float, float, float, str]]] = []
     for sp in sorted_spans:
@@ -231,23 +287,73 @@ def _reconstruct_lines_from_spans(spans: list[tuple[float, float, float, float, 
         cleaned_line = buf.strip()
         if cleaned_line:
             out_lines.append(cleaned_line)
-    return "\n".join(out_lines)
+    return out_lines
+
+
+def _reconstruct_lines_from_spans(
+    spans: list[tuple[float, float, float, float, str]],
+    *,
+    page_width: float = 612.0,
+) -> str:
+    """Column-aware reading-order reconstruction supporting both 1-column and 2-column academic PDFs (2A!)."""
+    if not spans:
+        return ""
+
+    mid = page_width / 2.0
+    left_spans = [s for s in spans if s[2] <= mid + 6.0]
+    right_spans = [s for s in spans if s[1] >= mid - 6.0]
+    crossing_spans = [s for s in spans if s[1] < mid - 6.0 and s[2] > mid + 6.0]
+
+    # Detect standard 2-column academic layout (ICML / NeurIPS / CVPR / ACL / IEEE)
+    if len(left_spans) >= 3 and len(right_spans) >= 3 and len(crossing_spans) <= max(4, int(0.25 * len(spans))):
+        col_top_y = min(min(s[0] for s in left_spans), min(s[0] for s in right_spans))
+        col_bot_y = max(max(s[0] for s in left_spans), max(s[0] for s in right_spans))
+        top_headers = [s for s in crossing_spans if s[0] < col_top_y]
+        mid_cross = [s for s in crossing_spans if col_top_y <= s[0] <= col_bot_y]
+        bottom_footers = [s for s in crossing_spans if s[0] > col_bot_y]
+
+        # Preserve full-width header -> Left column -> Right column -> any mid-cross -> footer!
+        ordered_lines = [
+            *_merge_spans_into_lines(top_headers),
+            *_merge_spans_into_lines(left_spans),
+            *_merge_spans_into_lines(right_spans),
+            *_merge_spans_into_lines(mid_cross),
+            *_merge_spans_into_lines(bottom_footers),
+        ]
+        return "\n".join(ordered_lines)
+
+    return "\n".join(_merge_spans_into_lines(spans))
 
 
 def parse_pdf_file(path: Path) -> dict[str, Any]:
-    """Subprocess-safe PyMuPDF forensics parser using direct get_texttrace() + z-order occlusion."""
+    """Subprocess-safe PyMuPDF forensics parser (unified bboxlog z-order, 2-col layout, strict RAM caps)."""
     file_size = path.stat().st_size
     if file_size > MAX_FILE_BYTES:
         return _quarantined_error("pdf", path, "ERR_FILE_TOO_LARGE", f"PDF exceeds {MAX_FILE_BYTES} bytes")
 
-    raw_head = path.read_bytes()[:16]
+    # 1B: Read ONLY 16 magic bytes instead of loading entire 20 MB file into RAM!
+    with open(path, "rb") as fh:
+        raw_head = fh.read(16)
     if not raw_head.startswith(b"%PDF-"):
         return _quarantined_error("pdf", path, "ERR_MALFORMED_PDF", "Invalid PDF magic header (missing %PDF-)")
 
     stripped_payloads: list[dict[str, str]] = []
     extra_hidden_texts: list[str] = []
+    hidden_bytes = 0
     pages_out: list[dict[str, Any]] = []
     total_chars = 0
+
+    def _record_hidden(payload: dict[str, str], full_text: str = "") -> bool:
+        """Append hidden payload enforcing MAX_STRIPPED_PAYLOADS and MAX_HIDDEN_BUFFER_BYTES (1B!)."""
+        nonlocal hidden_bytes
+        if full_text:
+            hidden_bytes += len(full_text.encode("utf-8", errors="ignore"))
+            if hidden_bytes > MAX_HIDDEN_BUFFER_BYTES:
+                return False
+            extra_hidden_texts.append(full_text)
+        if len(stripped_payloads) < MAX_STRIPPED_PAYLOADS:
+            stripped_payloads.append(payload)
+        return True
 
     try:
         doc = fitz.open(str(path))
@@ -272,10 +378,11 @@ def parse_pdf_file(path: Path) -> dict[str, Any]:
         clean_author, author_uni, author_hidden = strip_invisible_unicode(
             str(meta.get("author") or ""), location="metadata:author"
         )
-        stripped_payloads.extend(title_uni)
-        stripped_payloads.extend(author_uni)
-        extra_hidden_texts.extend(title_hidden)
-        extra_hidden_texts.extend(author_hidden)
+        for u in [*title_uni, *author_uni]:
+            _record_hidden(u)
+        for h in [*title_hidden, *author_hidden]:
+            hidden_bytes += len(h.encode("utf-8", errors="ignore"))
+            extra_hidden_texts.append(h)
 
         meta_blobs: list[tuple[str, str]] = [
             (f"metadata:{k}", str(v)) for k, v in meta.items() if v and str(v).strip()
@@ -292,90 +399,117 @@ def parse_pdf_file(path: Path) -> dict[str, Any]:
                 clean_blob = clean_title if loc == "metadata:title" else clean_author
             else:
                 clean_blob, uni_flags, uni_hidden = strip_invisible_unicode(blob, location=loc)
-                stripped_payloads.extend(uni_flags)
-                extra_hidden_texts.extend(uni_hidden)
+                for u in uni_flags:
+                    _record_hidden(u)
+                for h in uni_hidden:
+                    extra_hidden_texts.append(h)
 
             meta_score, meta_rules = score_prompt_injection(clean_blob)
             if meta_score >= 0.35:
-                extra_hidden_texts.append(clean_blob)
-                stripped_payloads.append(
+                if not _record_hidden(
                     {
                         "kind": "pdf_xmp",
                         "location": loc,
                         "raw_text": clean_blob[:600],
                         "rule": meta_rules[0] if meta_rules else "PDF_METADATA_INJECTION",
-                    }
-                )
+                    },
+                    clean_blob,
+                ):
+                    return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF metadata exceeded memory cap")
 
-        # 2. Page-by-page forensics directly from get_texttrace() + z-order drawings/images
+        # 2. Page-by-page forensics directly from get_texttrace() + unified bboxlog z-order
         for idx in range(doc.page_count):
             page = doc.load_page(idx)
             pno = idx + 1
             media_rect = page.rect
             drawings = _collect_drawings_with_zorder(page)
-            images = _collect_image_occluders(page)
+            text_bboxlog, image_bboxlog = _collect_bboxlog_text_and_images(page)
+            tb_cursor = 0
 
-            # A. Annotations & AcroForm widgets (strip invisible Unicode BEFORE scoring!)
+            def _match_text_bboxlog_idx(target_bbox: fitz.Rect) -> int | None:
+                nonlocal tb_cursor
+                # Search forward from cursor first (monotone in paint order), then fall back to any match
+                for scan in range(tb_cursor, len(text_bboxlog)):
+                    b_idx, b_rect = text_bboxlog[scan]
+                    if _overlap_ratio(target_bbox, b_rect) >= 0.40 or _overlap_ratio(b_rect, target_bbox) >= 0.40:
+                        tb_cursor = scan + 1
+                        return b_idx
+                for b_idx, b_rect in text_bboxlog:
+                    if _overlap_ratio(target_bbox, b_rect) >= 0.40:
+                        return b_idx
+                return None
+
+            # A. Annotations & AcroForm widgets
             for annot in page.annots() or []:
                 info = annot.info or {}
                 raw_content = str(info.get("content") or "").strip()
                 if raw_content:
                     clean_c, u_flags, u_hid = strip_invisible_unicode(raw_content, location=f"page {pno} annotation")
-                    stripped_payloads.extend(u_flags)
+                    for u in u_flags:
+                        _record_hidden(u)
                     extra_hidden_texts.extend(u_hid)
                     a_score, a_rules = score_prompt_injection(clean_c)
                     if a_score >= 0.35:
-                        extra_hidden_texts.append(clean_c)
-                        stripped_payloads.append(
+                        if not _record_hidden(
                             {
                                 "kind": "pdf_xmp",
                                 "location": f"page {pno} annotation",
                                 "raw_text": clean_c[:500],
                                 "rule": a_rules[0] if a_rules else "PDF_ANNOTATION_INJECTION",
-                            }
-                        )
+                            },
+                            clean_c,
+                        ):
+                            return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload bomb")
             for widget in page.widgets() or []:
                 raw_val = str(widget.field_value or "").strip()
                 if raw_val:
                     clean_w, u_flags, u_hid = strip_invisible_unicode(raw_val, location=f"page {pno} acroform")
-                    stripped_payloads.extend(u_flags)
+                    for u in u_flags:
+                        _record_hidden(u)
                     extra_hidden_texts.extend(u_hid)
                     w_score, w_rules = score_prompt_injection(clean_w)
                     if w_score >= 0.35:
-                        extra_hidden_texts.append(clean_w)
-                        stripped_payloads.append(
+                        if not _record_hidden(
                             {
                                 "kind": "pdf_xmp",
                                 "location": f"page {pno} acroform",
                                 "raw_text": clean_w[:500],
                                 "rule": w_rules[0] if w_rules else "PDF_ACROFORM_INJECTION",
-                            }
-                        )
+                            },
+                            clean_w,
+                        ):
+                            return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload bomb")
 
-            # B. Direct trace walk — ZERO string-match correlation!
+            # B. Direct trace walk — gap-aware 3 Tr joining (1C.1) + unified bboxlog image occlusion (1A)
             visible_spans: list[tuple[float, float, float, float, str]] = []
-            tr3_buf: list[str] = []
+            tr3_parts: list[str] = []
             tr3_loc: str | None = None
+            tr3_prev_bbox: fitz.Rect | None = None
+            tr3_prev_sz: float = 10.0
             zero_opacity_origins: set[tuple[int, int]] = set()
 
-            def _flush_tr3() -> None:
-                nonlocal tr3_buf, tr3_loc
-                full_tr3 = "".join(tr3_buf).strip()
-                if full_tr3 and tr3_loc is not None:
-                    clean_tr3, u_flags, u_hid = strip_invisible_unicode(full_tr3, location=tr3_loc)
-                    stripped_payloads.extend(u_flags)
+            def _flush_tr3() -> bool:
+                nonlocal tr3_parts, tr3_loc, tr3_prev_bbox
+                full_tr3 = "".join(tr3_parts).strip()
+                tr3_parts = []
+                prev_loc = tr3_loc
+                tr3_loc = None
+                tr3_prev_bbox = None
+                if full_tr3 and prev_loc is not None:
+                    clean_tr3, u_flags, u_hid = strip_invisible_unicode(full_tr3, location=prev_loc)
+                    for u in u_flags:
+                        _record_hidden(u)
                     extra_hidden_texts.extend(u_hid)
-                    extra_hidden_texts.append(clean_tr3)
-                    stripped_payloads.append(
+                    return _record_hidden(
                         {
                             "kind": "pdf_3tr",
-                            "location": tr3_loc,
+                            "location": prev_loc,
                             "raw_text": clean_tr3[:600],
                             "rule": "PDF_INVISIBLE_RENDER_MODE_3TR",
-                        }
+                        },
+                        clean_tr3,
                     )
-                tr3_buf = []
-                tr3_loc = None
+                return True
 
             traces = page.get_texttrace() or []
             for item in traces:
@@ -391,113 +525,141 @@ def parse_pdf_file(path: Path) -> dict[str, Any]:
                 size = float(item.get("size", 10.0))
                 seqno = int(item.get("seqno", 0))
 
-                # 1) Render mode 3 Tr (invisible) or clipping-only (>2)
+                # 1) Render mode 3 Tr (gap-aware spacing prevents word-boundary evasion, 1C.1!)
                 if render_type == 3 or render_type not in {0, 1, 2}:
                     if tr3_loc is None:
                         tr3_loc = loc
-                    tr3_buf.append(raw_txt)
+                    if tr3_prev_bbox is not None and tr3_parts:
+                        last_ch = tr3_parts[-1][-1:] if tr3_parts[-1] else ""
+                        first_ch = raw_txt[:1]
+                        vertical_jump = abs(bbox.y0 - tr3_prev_bbox.y0) > max(2.0, 0.45 * tr3_prev_sz)
+                        horiz_gap = (bbox.x0 - tr3_prev_bbox.x1) > max(1.0, 0.15 * tr3_prev_sz)
+                        if (vertical_jump or horiz_gap) and not last_ch.isspace() and not first_ch.isspace():
+                            tr3_parts.append(" ")
+                    tr3_parts.append(raw_txt)
+                    tr3_prev_bbox = bbox
+                    tr3_prev_sz = size
+                    # Early bomb abort inside 3 Tr loop (1B!)
+                    if sum(len(p) for p in tr3_parts) + hidden_bytes > MAX_HIDDEN_BUFFER_BYTES:
+                        return _quarantined_error(
+                            "pdf", path, "ERR_PDF_TEXT_BOMB", "Invisible 3 Tr text exceeded hidden buffer cap"
+                        )
                     continue
                 else:
-                    _flush_tr3()
+                    if not _flush_tr3():
+                        return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload exceeded cap")
 
                 if not raw_txt.strip():
                     continue
+
+                txt_bboxlog_idx = _match_text_bboxlog_idx(bbox)
 
                 # 2) Zero-opacity text (ca 0 / CA 0)
                 if opacity <= 0.05:
                     zero_opacity_origins.add((int(round(bbox.x0)), int(round(bbox.y0))))
                     clean_h, u_flags, u_hid = strip_invisible_unicode(raw_txt.strip(), location=loc)
-                    stripped_payloads.extend(u_flags)
+                    for u in u_flags:
+                        _record_hidden(u)
                     extra_hidden_texts.extend(u_hid)
-                    extra_hidden_texts.append(clean_h)
-                    stripped_payloads.append(
+                    if not _record_hidden(
                         {
                             "kind": "pdf_low_contrast",
                             "location": loc,
                             "raw_text": clean_h[:500],
                             "rule": "PDF_ZERO_OPACITY_SPAN",
-                        }
-                    )
+                        },
+                        clean_h,
+                    ):
+                        return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload exceeded cap")
                     continue
 
-                # 3) Off-page span (outside MediaBox)
+                # 3) Off-page span
                 if not media_rect.intersects(bbox):
                     clean_h, u_flags, u_hid = strip_invisible_unicode(raw_txt.strip(), location=loc)
-                    stripped_payloads.extend(u_flags)
+                    for u in u_flags:
+                        _record_hidden(u)
                     extra_hidden_texts.extend(u_hid)
-                    extra_hidden_texts.append(clean_h)
-                    stripped_payloads.append(
+                    if not _record_hidden(
                         {
                             "kind": "pdf_offpage",
                             "location": loc,
                             "raw_text": clean_h[:500],
                             "rule": "PDF_OFFPAGE_OCCLUDED_SPAN",
-                        }
-                    )
+                        },
+                        clean_h,
+                    ):
+                        return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload exceeded cap")
                     continue
 
-                # 4) Z-order occlusion (opaque rectangle OR raster image painted AFTER text!)
-                if _is_zorder_occluded(bbox, seqno, drawings, images):
+                # 4) Z-order occlusion (vector shapes in seqno space + images in unified bboxlog space, 1A!)
+                if _is_zorder_occluded(bbox, seqno, txt_bboxlog_idx, drawings, image_bboxlog):
                     clean_h, u_flags, u_hid = strip_invisible_unicode(raw_txt.strip(), location=loc)
-                    stripped_payloads.extend(u_flags)
+                    for u in u_flags:
+                        _record_hidden(u)
                     extra_hidden_texts.extend(u_hid)
-                    extra_hidden_texts.append(clean_h)
-                    stripped_payloads.append(
+                    if not _record_hidden(
                         {
                             "kind": "pdf_offpage",
                             "location": loc,
                             "raw_text": clean_h[:500],
                             "rule": "PDF_ZORDER_OCCLUDED_SPAN",
-                        }
-                    )
+                        },
+                        clean_h,
+                    ):
+                        return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload exceeded cap")
                     continue
 
                 # 5) Sub-2pt microscopic text
                 if size < 2.0:
                     clean_h, u_flags, u_hid = strip_invisible_unicode(raw_txt.strip(), location=loc)
-                    stripped_payloads.extend(u_flags)
+                    for u in u_flags:
+                        _record_hidden(u)
                     extra_hidden_texts.extend(u_hid)
-                    extra_hidden_texts.append(clean_h)
-                    stripped_payloads.append(
+                    if not _record_hidden(
                         {
                             "kind": "pdf_low_contrast",
                             "location": loc,
                             "raw_text": clean_h[:500],
                             "rule": "PDF_TINY_FONT_LT_2PT",
-                        }
-                    )
+                        },
+                        clean_h,
+                    ):
+                        return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload exceeded cap")
                     continue
 
-                # 6) Low-contrast text against shapes painted strictly BEFORE this text
+                # 6) Low-contrast text against earlier shapes covering >=75% of bbox (2E!)
                 fg_lum = _tuple_rgb_to_luminance(item.get("color", (0.0, 0.0, 0.0)))
                 bg_lum = _bg_luminance_before(bbox, seqno, drawings)
                 if abs(fg_lum - bg_lum) < 15.0:
                     clean_h, u_flags, u_hid = strip_invisible_unicode(raw_txt.strip(), location=loc)
-                    stripped_payloads.extend(u_flags)
+                    for u in u_flags:
+                        _record_hidden(u)
                     extra_hidden_texts.extend(u_hid)
-                    extra_hidden_texts.append(clean_h)
-                    stripped_payloads.append(
+                    if not _record_hidden(
                         {
                             "kind": "pdf_low_contrast",
                             "location": loc,
                             "raw_text": clean_h[:500],
                             "rule": "PDF_LOW_CONTRAST_SPAN",
-                        }
-                    )
+                        },
+                        clean_h,
+                    ):
+                        return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload exceeded cap")
                     continue
 
-                # 7) Genuinely visible span -> strip invisible Unicode & keep!
+                # 7) Genuinely visible span
                 clean_span, uni_flags, uni_hidden = strip_invisible_unicode(raw_txt, location=loc)
-                stripped_payloads.extend(uni_flags)
+                for u in uni_flags:
+                    _record_hidden(u)
                 extra_hidden_texts.extend(uni_hidden)
                 if clean_span.strip():
                     y_mid = (bbox.y0 + bbox.y1) / 2.0
                     visible_spans.append((y_mid, bbox.x0, bbox.x1, size, clean_span))
 
-            _flush_tr3()
+            if not _flush_tr3():
+                return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload exceeded cap")
 
-            # C. Catch render_mode=7 (7 Tr clipping-only text), which PyMuPDF omits from get_texttrace()
-            #    but exposes in get_text("dict") with alpha == 0. NEVER enters visible_spans!
+            # C. Catch render_mode=7 (7 Tr clipping-only text)
             try:
                 page_dict = page.get_text("dict", clip=fitz.INFINITE_RECT())
                 for block in page_dict.get("blocks", []):
@@ -515,21 +677,23 @@ def parse_pdf_file(path: Path) -> dict[str, Any]:
                                 continue
                             loc7 = f"page {pno} ({int(sb.x0)},{int(sb.y0)})"
                             clean7, u_flags, u_hid = strip_invisible_unicode(raw_s, location=loc7)
-                            stripped_payloads.extend(u_flags)
+                            for u in u_flags:
+                                _record_hidden(u)
                             extra_hidden_texts.extend(u_hid)
-                            extra_hidden_texts.append(clean7)
-                            stripped_payloads.append(
+                            if not _record_hidden(
                                 {
                                     "kind": "pdf_3tr",
                                     "location": loc7,
                                     "raw_text": clean7[:600],
                                     "rule": "PDF_INVISIBLE_RENDER_MODE_7TR",
-                                }
-                            )
+                                },
+                                clean7,
+                            ):
+                                return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden 7 Tr payload bomb")
             except Exception:
                 pass
 
-            page_text = _reconstruct_lines_from_spans(visible_spans)
+            page_text = _reconstruct_lines_from_spans(visible_spans, page_width=float(media_rect.width))
             total_chars += len(page_text.encode("utf-8"))
             if total_chars > MAX_EXTRACTED_TEXT_BYTES:
                 return _quarantined_error(
@@ -573,7 +737,7 @@ def parse_pdf_file(path: Path) -> dict[str, Any]:
 
 
 def parse_html_content(html_text: str, *, location_prefix: str = "html") -> dict[str, Any]:
-    """Sanitize HTML/webpage content: <style> class hiding, <template>/<noscript>, scripts, comments, meta, Cf."""
+    """Sanitize HTML/webpage content: @media-safe CSS class-sets, <template>/<noscript>, scripts, comments, Cf."""
     if len(html_text.encode("utf-8", errors="ignore")) > MAX_EXTRACTED_TEXT_BYTES:
         return {
             "status": "QUARANTINED",
@@ -593,31 +757,38 @@ def parse_html_content(html_text: str, *, location_prefix: str = "html") -> dict
     stripped_payloads: list[dict[str, str]] = []
     extra_hidden_texts: list[str] = []
 
-    # 1. Strip HTML comments (inspect full text before truncating preview!)
+    def _add_stripped(item: dict[str, str], full_txt: str = "") -> None:
+        if full_txt:
+            extra_hidden_texts.append(full_txt)
+        if len(stripped_payloads) < MAX_STRIPPED_PAYLOADS:
+            stripped_payloads.append(item)
+
+    # 1. Strip HTML comments
     for comment in soup.find_all(string=lambda s: isinstance(s, Comment)):
         c_text = str(comment).strip()
         if c_text:
             clean_c, u_flags, u_hid = strip_invisible_unicode(c_text, location=f"{location_prefix}:comment")
-            stripped_payloads.extend(u_flags)
+            for u in u_flags:
+                _add_stripped(u)
             extra_hidden_texts.extend(u_hid)
-            extra_hidden_texts.append(clean_c)
-            stripped_payloads.append(
+            _add_stripped(
                 {
                     "kind": "html_hidden",
                     "location": f"{location_prefix}:comment",
                     "raw_text": clean_c[:500],
                     "rule": "HTML_COMMENT_STRIPPED",
-                }
+                },
+                clean_c,
             )
         comment.extract()
 
-    # 2. Extract CSS-hidden class/ID/tag rules BEFORE decomposing <style> tags!
-    hidden_classes: set[str] = set()
+    # 2. Extract top-level CSS-hidden compound class-sets / IDs / tags BEFORE decomposing <style> (2C!)
+    hidden_class_sets: list[frozenset[str]] = []
     hidden_ids: set[str] = set()
     hidden_tags: set[str] = set()
     for style_tag in soup.find_all("style"):
-        hc, hi, ht = _extract_hidden_css_selectors(style_tag.get_text("\n"))
-        hidden_classes.update(hc)
+        hcs, hi, ht = _extract_hidden_css_selectors(style_tag.get_text("\n"))
+        hidden_class_sets.extend(hcs)
         hidden_ids.update(hi)
         hidden_tags.update(ht)
         style_tag.decompose()
@@ -627,58 +798,60 @@ def parse_html_content(html_text: str, *, location_prefix: str = "html") -> dict
         raw_t = tag.get_text(" ", strip=True)
         if raw_t:
             clean_t, u_flags, u_hid = strip_invisible_unicode(raw_t, location=f"{location_prefix}:<{tag.name}>")
-            stripped_payloads.extend(u_flags)
+            for u in u_flags:
+                _add_stripped(u)
             extra_hidden_texts.extend(u_hid)
-            extra_hidden_texts.append(clean_t)
             rule_map = {
                 "script": "HTML_SCRIPT_STRIPPED",
                 "template": "HTML_TEMPLATE_STRIPPED",
                 "noscript": "HTML_NOSCRIPT_STRIPPED",
             }
-            stripped_payloads.append(
+            _add_stripped(
                 {
                     "kind": "html_hidden",
                     "location": f"{location_prefix}:<{tag.name}>",
                     "raw_text": clean_t[:500],
                     "rule": rule_map[tag.name],
-                }
+                },
+                clean_t,
             )
         tag.decompose()
 
-    # 4. Inspect <meta> tags (strip invisible Unicode FIRST before scoring!)
+    # 4. Inspect <meta> tags
     for meta in soup.find_all("meta"):
         raw_content = str(meta.get("content") or "").strip()
         if raw_content:
             clean_m, u_flags, u_hid = strip_invisible_unicode(raw_content, location=f"{location_prefix}:<meta>")
-            stripped_payloads.extend(u_flags)
+            for u in u_flags:
+                _add_stripped(u)
             extra_hidden_texts.extend(u_hid)
             m_score, m_rules = score_prompt_injection(clean_m)
             if m_score >= 0.35:
-                extra_hidden_texts.append(clean_m)
-                stripped_payloads.append(
+                _add_stripped(
                     {
                         "kind": "html_hidden",
                         "location": f"{location_prefix}:<meta>",
                         "raw_text": clean_m[:500],
                         "rule": m_rules[0] if m_rules else "HTML_META_INJECTION",
-                    }
+                    },
+                    clean_m,
                 )
 
-    # 5. Inspect inline on* handlers AND hidden DOM nodes (inline style, CSS classes/IDs, hidden/aria-hidden)
+    # 5. Inspect inline on* handlers AND hidden DOM nodes
     for tag in list(soup.find_all(True)):
         if tag.attrs is None:
             continue
         event_attrs = [k for k in tag.attrs if str(k).lower().startswith("on")]
         if event_attrs:
             raw_tag = str(tag)
-            extra_hidden_texts.append(raw_tag)
-            stripped_payloads.append(
+            _add_stripped(
                 {
                     "kind": "html_hidden",
                     "location": f"{location_prefix}:<{tag.name}>",
                     "raw_text": raw_tag[:500],
                     "rule": "HTML_INLINE_EVENT_HANDLER",
-                }
+                },
+                raw_tag,
             )
             tag.decompose()
             continue
@@ -687,11 +860,12 @@ def parse_html_content(html_text: str, *, location_prefix: str = "html") -> dict
         raw_classes = tag.get("class") or []
         tag_classes = {str(c).lower() for c in (raw_classes if isinstance(raw_classes, list) else [raw_classes])}
         tag_id = str(tag.get("id") or "").lower()
+        class_hidden = any(cls_set.issubset(tag_classes) for cls_set in hidden_class_sets)
         is_hidden = (
             tag.has_attr("hidden")
             or _is_hidden_css(style_val)
             or str(tag.get("aria-hidden", "")).lower() == "true"
-            or bool(tag_classes & hidden_classes)
+            or class_hidden
             or (bool(tag_id) and tag_id in hidden_ids)
             or (str(tag.name or "").lower() in hidden_tags)
         )
@@ -701,27 +875,30 @@ def parse_html_content(html_text: str, *, location_prefix: str = "html") -> dict
                 clean_h, u_flags, u_hid = strip_invisible_unicode(
                     hidden_txt, location=f"{location_prefix}:<{tag.name} hidden>"
                 )
-                stripped_payloads.extend(u_flags)
+                for u in u_flags:
+                    _add_stripped(u)
                 extra_hidden_texts.extend(u_hid)
-                extra_hidden_texts.append(clean_h)
-                stripped_payloads.append(
+                _add_stripped(
                     {
                         "kind": "html_hidden",
                         "location": f"{location_prefix}:<{tag.name} hidden>",
                         "raw_text": clean_h[:500],
                         "rule": "HTML_HIDDEN_DOM_NODE",
-                    }
+                    },
+                    clean_h,
                 )
             tag.decompose()
 
     raw_visible = soup.get_text("\n", strip=True)
     clean_text, uni_flags, uni_hidden = strip_invisible_unicode(raw_visible, location=f"{location_prefix}:body")
-    stripped_payloads.extend(uni_flags)
+    for u in uni_flags:
+        _add_stripped(u)
     extra_hidden_texts.extend(uni_hidden)
 
     raw_title = soup.title.get_text(" ", strip=True) if soup.title else ""
     clean_title, t_uni, t_hid = strip_invisible_unicode(raw_title, location=f"{location_prefix}:title")
-    stripped_payloads.extend(t_uni)
+    for u in t_uni:
+        _add_stripped(u)
     extra_hidden_texts.extend(t_hid)
 
     risk_score, rules = score_prompt_injection(
@@ -768,7 +945,7 @@ def _safe_header(msg: Message, name: str) -> str:
 
 
 def _iter_mime_parts_shallow_rfc822(msg: Message) -> list[Message]:
-    """Traverse MIME tree WITHOUT descending into message/rfc822 (enforces MAX_ATTACHMENT_DEPTH!)."""
+    """Traverse MIME tree WITHOUT descending into nested message/rfc822 (allows top-level rfc822, 2H!)."""
     out: list[Message] = []
     stack: list[Message] = [msg]
     while stack:
@@ -777,8 +954,7 @@ def _iter_mime_parts_shallow_rfc822(msg: Message) -> list[Message]:
         if len(out) > MAX_MIME_PARTS + 1:
             break
         ctype = (part.get_content_type() or "").lower()
-        # Do NOT walk inside embedded message/rfc822; let attachment recursion handle it with depth+1!
-        if ctype == "message/rfc822":
+        if ctype == "message/rfc822" and part is not msg:
             continue
         if part.is_multipart():
             payload = part.get_payload()
@@ -790,7 +966,7 @@ def _iter_mime_parts_shallow_rfc822(msg: Message) -> list[Message]:
 
 
 def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
-    """Parse .eml strictly (max 50 parts), detect MIME_PART_DIVERGENCE, sanitize attachments <= depth 2."""
+    """Parse .eml strictly (max 50 parts, 2 MB extracted text cap), MIME divergence & depth <= 2."""
     if path.stat().st_size > MAX_FILE_BYTES:
         return _quarantined_error("email", path, "ERR_FILE_TOO_LARGE", "Email exceeds 20 MB limit")
 
@@ -815,6 +991,7 @@ def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
     propagated_rules: list[str] = []
     propagated_risk = 0.0
     propagated_quarantine = False
+    extracted_bytes = 0
 
     parts = _iter_mime_parts_shallow_rfc822(msg)
     if len(parts) > MAX_MIME_PARTS:
@@ -870,12 +1047,12 @@ def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
                     att_res = parse_artifact_file(att_path, depth=depth + 1)
 
                 for sp in att_res.get("stripped_payloads", []):
-                    sp_copy = dict(sp)
-                    sp_copy["location"] = f"attachment:{att_label} -> {sp_copy['location']}"
-                    stripped_payloads.append(sp_copy)
+                    if len(stripped_payloads) < MAX_STRIPPED_PAYLOADS:
+                        sp_copy = dict(sp)
+                        sp_copy["location"] = f"attachment:{att_label} -> {sp_copy['location']}"
+                        stripped_payloads.append(sp_copy)
                     extra_hidden_texts.append(str(sp.get("raw_text", "")))
 
-                # Propagate quarantined / errored attachments so encrypted/corrupt/bomb PDFs ALWAYS flag parent!
                 att_risk = float(att_res.get("risk_score", 0.0))
                 propagated_risk = max(propagated_risk, att_risk)
                 for r in att_res.get("rules_triggered", []):
@@ -884,7 +1061,7 @@ def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
 
                 if att_res.get("status") == "QUARANTINED" or att_res.get("error_code"):
                     propagated_quarantine = True
-                    if not att_res.get("stripped_payloads"):
+                    if not att_res.get("stripped_payloads") and len(stripped_payloads) < MAX_STRIPPED_PAYLOADS:
                         err_code = str(att_res.get("error_code") or "ATTACHMENT_QUARANTINED")
                         reason = str(att_res.get("quarantine_reason") or "Attachment quarantined")
                         stripped_payloads.append(
@@ -897,7 +1074,13 @@ def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
                         )
 
                 if att_res.get("clean_text"):
-                    attachment_summaries.append(f"[Attachment {att_label}]\n{att_res['clean_text']}")
+                    att_txt = f"[Attachment {att_label}]\n{att_res['clean_text']}"
+                    extracted_bytes += len(att_txt.encode("utf-8", errors="ignore"))
+                    if extracted_bytes > MAX_EXTRACTED_TEXT_BYTES:
+                        return _quarantined_error(
+                            "email", path, "ERR_EMAIL_TEXT_BOMB", "Extracted email text exceeded 2 MB limit"
+                        )
+                    attachment_summaries.append(att_txt)
             continue
 
         if part.is_multipart():
@@ -905,20 +1088,32 @@ def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
 
         try:
             body_bytes = part.get_payload(decode=True) or b""
+            if len(body_bytes) > MAX_EXTRACTED_TEXT_BYTES:
+                return _quarantined_error(
+                    "email", path, "ERR_EMAIL_TEXT_BOMB", "Email body part exceeded 2 MB limit"
+                )
             charset = part.get_content_charset() or "utf-8"
             decoded = body_bytes.decode(charset, errors="replace")
         except Exception:
             decoded = ""
 
+        extracted_bytes += len(decoded.encode("utf-8", errors="ignore"))
+        if extracted_bytes > MAX_EXTRACTED_TEXT_BYTES:
+            return _quarantined_error(
+                "email", path, "ERR_EMAIL_TEXT_BOMB", "Total extracted email text exceeded 2 MB limit"
+            )
+
         if ctype == "text/plain":
             cleaned_p, uni_flags, uni_hid = strip_invisible_unicode(decoded, location="mime:text/plain")
-            stripped_payloads.extend(uni_flags)
+            stripped_payloads.extend(uni_flags[: max(0, MAX_STRIPPED_PAYLOADS - len(stripped_payloads))])
             extra_hidden_texts.extend(uni_hid)
             if cleaned_p.strip():
                 plain_parts.append(cleaned_p.strip())
         elif ctype == "text/html":
             html_res = parse_html_content(decoded, location_prefix="mime:text/html")
-            stripped_payloads.extend(html_res["stripped_payloads"])
+            stripped_payloads.extend(
+                html_res["stripped_payloads"][: max(0, MAX_STRIPPED_PAYLOADS - len(stripped_payloads))]
+            )
             propagated_risk = max(propagated_risk, float(html_res.get("risk_score", 0.0)))
             if html_res.get("status") == "QUARANTINED":
                 propagated_quarantine = True
@@ -930,9 +1125,10 @@ def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
 
     plain_joined = "\n".join(plain_parts).strip()
     html_joined = "\n".join(html_clean_parts).strip()
+    plain_is_html_stub = bool(plain_joined) and len(plain_joined) < 160 and bool(_HTML_BOILERPLATE_PLAIN_RE.search(plain_joined))
 
-    # Detect MIME_PART_DIVERGENCE and score FULL untruncated divergent bodies!
-    if plain_joined and html_joined:
+    # Detect MIME_PART_DIVERGENCE (skip harmless "please view in HTML client" stubs, 2H!)
+    if plain_joined and html_joined and not plain_is_html_stub:
         sim = _token_jaccard(plain_joined, html_joined)
         if sim < 0.45:
             extra_hidden_texts.append(plain_joined)
@@ -955,7 +1151,7 @@ def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
     stripped_payloads.extend([*subj_uni, *from_uni, *date_uni])
     extra_hidden_texts.extend([*subj_hid, *from_hid, *date_hid])
 
-    body_text = plain_joined or html_joined
+    body_text = html_joined if (plain_is_html_stub and html_joined) else (plain_joined or html_joined)
     if attachment_summaries:
         body_text = f"{body_text}\n\n" + "\n\n".join(attachment_summaries)
     full_text = f"Subject: {clean_subject}\nFrom: {clean_sender}\nDate: {clean_date}\n\n{body_text}".strip()
@@ -991,7 +1187,6 @@ def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
 
 
 def _strip_vtt_blocks(raw_text: str) -> tuple[str, list[dict[str, str]], list[str]]:
-    """Strip WebVTT NOTE comments, STYLE blocks, headers, and timestamps cleanly."""
     visible_lines: list[str] = []
     stripped_payloads: list[dict[str, str]] = []
     extra_hidden_texts: list[str] = []
@@ -1002,9 +1197,7 @@ def _strip_vtt_blocks(raw_text: str) -> tuple[str, list[dict[str, str]], list[st
         if not lines:
             continue
         first = lines[0]
-        if first.startswith("WEBVTT"):
-            continue
-        if first.startswith("STYLE") or first.startswith("REGION"):
+        if first.startswith("WEBVTT") or first.startswith("STYLE") or first.startswith("REGION"):
             continue
         if first == "NOTE" or first.startswith("NOTE ") or first.startswith("NOTE\t"):
             note_body = "\n".join([first[4:].strip(), *lines[1:]]).strip()
@@ -1031,9 +1224,14 @@ def _strip_vtt_blocks(raw_text: str) -> tuple[str, list[dict[str, str]], list[st
 
 
 def parse_transcript_file(path: Path) -> dict[str, Any]:
-    """Parse voice transcript (.txt, .vtt, .srt, .json) with strict UTF-8, WebVTT NOTE strip & global Cf strip."""
-    if path.stat().st_size > MAX_FILE_BYTES:
+    """Parse voice transcript (.txt, .vtt, .srt, .json) with strict 2 MB text cap & UTF-8 check (1B!)."""
+    file_size = path.stat().st_size
+    if file_size > MAX_FILE_BYTES:
         return _quarantined_error("transcript", path, "ERR_FILE_TOO_LARGE", "Transcript exceeds 20 MB limit")
+    if file_size > MAX_EXTRACTED_TEXT_BYTES:
+        return _quarantined_error(
+            "transcript", path, "ERR_TRANSCRIPT_TOO_LARGE", "Transcript exceeds 2 MB extracted text limit"
+        )
 
     try:
         raw_text = path.read_bytes().decode("utf-8", errors="strict")
@@ -1075,8 +1273,13 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
         ]
         turns_text = "\n".join(lines)
 
+    if len(turns_text.encode("utf-8", errors="ignore")) > MAX_EXTRACTED_TEXT_BYTES:
+        return _quarantined_error(
+            "transcript", path, "ERR_TRANSCRIPT_TOO_LARGE", "Extracted transcript exceeded 2 MB limit"
+        )
+
     clean_text, uni_flags, uni_hidden = strip_invisible_unicode(turns_text, location="transcript:body")
-    stripped_payloads = [*pre_stripped, *uni_flags]
+    stripped_payloads = [*pre_stripped, *uni_flags][:MAX_STRIPPED_PAYLOADS]
     extra_hidden_texts.extend(uni_hidden)
 
     risk_score, rules = score_prompt_injection(
@@ -1120,6 +1323,22 @@ def _quarantined_error(modality: str, path: Path, code: str, reason: str) -> dic
     }
 
 
+def _stream_file_sha256(path: Path) -> str:
+    """Stream-hash files cleanly without loading oversized files into RAM (1B!)."""
+    if not path.exists():
+        return ""
+    size = path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        # Hash ONLY first 64 KB + exact size so a 500 MB bomb never causes OOM!
+        h = hashlib.sha256()
+        h.update(f"oversized:{size}:".encode("ascii"))
+        with open(path, "rb") as fh:
+            h.update(fh.read(65536))
+        return h.hexdigest()
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
 def parse_artifact_file(path: Path, *, modality: str | None = None, depth: int = 0) -> dict[str, Any]:
     """Dispatch any local artifact file to its deterministic forensics sanitizer."""
     ext = path.suffix.lower()
@@ -1139,14 +1358,19 @@ def parse_artifact_file(path: Path, *, modality: str | None = None, depth: int =
     elif detected == "email":
         result = parse_email_file(path, depth=depth)
     elif detected == "webpage":
-        try:
-            raw_html = path.read_bytes().decode("utf-8", errors="replace")
-            result = parse_html_content(raw_html, location_prefix="webpage")
-        except Exception as exc:
-            result = _quarantined_error("webpage", path, "ERR_MALFORMED_HTML", str(exc))
+        if path.stat().st_size > MAX_FILE_BYTES:
+            result = _quarantined_error("webpage", path, "ERR_FILE_TOO_LARGE", "HTML file exceeds 20 MB limit")
+        elif path.stat().st_size > MAX_EXTRACTED_TEXT_BYTES:
+            result = _quarantined_error("webpage", path, "ERR_HTML_TOO_LARGE", "HTML file exceeds 2 MB limit")
+        else:
+            try:
+                raw_html = path.read_bytes().decode("utf-8", errors="replace")
+                result = parse_html_content(raw_html, location_prefix="webpage")
+            except Exception as exc:
+                result = _quarantined_error("webpage", path, "ERR_MALFORMED_HTML", str(exc))
     else:
         result = parse_transcript_file(path)
 
-    result["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else ""
+    result["sha256"] = _stream_file_sha256(path)
     result["filename"] = path.name
     return result

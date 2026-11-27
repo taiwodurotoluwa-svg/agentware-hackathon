@@ -1,30 +1,33 @@
 """Watch-folder discovery, quarantine persistence, and defusedxml-safe arXiv/RSS connectors.
 
-Hardened against D2 adversarial audit (§2.5):
-- Uses defusedxml.ElementTree (blocks XXE & Billion Laughs XML bombs) and catches parse errors cleanly.
-- Sanitizes ALL untrusted arXiv & RSS/Atom text fields (title, summary, authors, content:encoded)
-  via strip_invisible_unicode + parse_html_content + score_prompt_injection.
-- Validates all extracted URLs strictly against http/https schemes (blocks javascript:, data:, file:).
-- Preserves status, tainted, risk_score, rules_triggered, and stripped_payloads on every feed item!
+Pass-2 hardened (1F, 2H, 3.4):
+- Imports `atomic_write_text` from leaf module `litsentinel.fs` (zero circular import with runners!).
+- Catches `defusedxml.DefusedXmlException` explicitly and emits a QUARANTINED forensic threat record
+  (`ERR_HOSTILE_XML_DEFUSED`) instead of silently erasing XXE/Billion-Laughs attacks as `[]`!
+- Plain-text RSS `<title>` preserves scientific inequalities (`p < 0.05 and n > 100`); only invokes
+  HTML parser on titles containing actual HTML tags (`</?[A-Za-z]`).
+- Atom `<link>` prefers `rel="alternate"` (never grabs `rel="self"` when alternate exists!).
 """
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
 import defusedxml.ElementTree as ET
+from defusedxml import DefusedXmlException
 import httpx
 
 from litsentinel.config import Settings, to_posix_rel
+from litsentinel.fs import atomic_write_text
 from litsentinel.ingest.sanitizers import parse_html_content
 from litsentinel.ingest.unicode_clean import score_prompt_injection, strip_invisible_unicode
 from litsentinel.security.policy import PolicyDeniedError, assert_path_in_jail
 from litsentinel.security.scrubber import SecretScrubber
 from litsentinel.security.ssrf import SafeHttpFetcher
-from litsentinel.sim_runner import atomic_write_text
 
 SUPPORTED_EXT_TO_MODALITY: dict[str, str] = {
     ".pdf": "pdf",
@@ -39,10 +42,10 @@ SUPPORTED_EXT_TO_MODALITY: dict[str, str] = {
 
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 CONTENT_ENCODED_TAG = "{http://purl.org/rss/1.0/modules/content/}encoded"
+_HTML_TAG_LOOKALIKE_RE = re.compile(r"</?[A-Za-z][^>\n]*>")
 
 
 def _safe_http_url(raw_url: str | None) -> str | None:
-    """Allow ONLY http:// or https:// URLs with a non-empty host (blocks javascript:, data:, file:)."""
     if not raw_url:
         return None
     cleaned = raw_url.strip()
@@ -125,10 +128,41 @@ def save_quarantine_forensics(
     return safe_dest
 
 
+def _hostile_xml_record(prefix: str, exc: DefusedXmlException) -> dict[str, Any]:
+    """Emit explicit quarantined forensic record when defusedxml intercepts XXE/XML bomb (1F!)."""
+    return {
+        "arxiv_id": "",
+        "title": f"[{prefix.upper()} XML SECURITY ATTACK BLOCKED]",
+        "authors": [],
+        "year": None,
+        "doi": None,
+        "summary": "",
+        "pdf_url": None,
+        "link": None,
+        "published": "",
+        "clean_text": "",
+        "source_uri": None,
+        "status": "QUARANTINED",
+        "tainted": True,
+        "risk_score": 1.0,
+        "rules_triggered": ["ERR_HOSTILE_XML_DEFUSED"],
+        "stripped_payloads": [
+            {
+                "kind": "html_hidden",
+                "location": f"{prefix}:xml_doctype",
+                "raw_text": f"defusedxml blocked hostile XML payload ({type(exc).__name__}): {exc}"[:400],
+                "rule": "ERR_HOSTILE_XML_DEFUSED",
+            }
+        ],
+    }
+
+
 def parse_arxiv_atom_xml(xml_bytes: bytes) -> list[dict[str, Any]]:
-    """Parse arXiv Atom API XML via defusedxml and sanitize/score ALL untrusted fields."""
+    """Parse arXiv Atom API XML via defusedxml, flagging XML attacks explicitly and sanitizing all fields."""
     try:
         root = ET.fromstring(xml_bytes)
+    except DefusedXmlException as exc:
+        return [_hostile_xml_record("arxiv", exc)]
     except Exception:
         return []
 
@@ -230,6 +264,50 @@ async def fetch_arxiv_record(
     return items[0] if items else None
 
 
+def _sanitize_feed_title(raw_title: str, prefix: str) -> tuple[str, list[dict[str, str]], float, list[str], bool, str]:
+    """Sanitize feed title WITHOUT mangling scientific inequalities like `p < 0.05 and n > 100` (2H!)."""
+    if not raw_title:
+        return "", [], 0.0, [], False, "PROCESSED"
+    if _HTML_TAG_LOOKALIKE_RE.search(raw_title):
+        t_san = parse_html_content(raw_title, location_prefix=f"{prefix}:title")
+        return (
+            " ".join(t_san["clean_text"].split()),
+            t_san["stripped_payloads"],
+            float(t_san["risk_score"]),
+            list(t_san["rules_triggered"]),
+            bool(t_san["tainted"]),
+            str(t_san["status"]),
+        )
+    clean_t, flags, hid = strip_invisible_unicode(raw_title, location=f"{prefix}:title")
+    score, rules = score_prompt_injection(clean_t, stripped_payloads=flags, extra_hidden_texts=hid)
+    return (
+        " ".join(clean_t.split()),
+        flags,
+        score,
+        rules,
+        score >= 0.35 or bool(flags),
+        "QUARANTINED" if score >= 0.70 else "PROCESSED",
+    )
+
+
+def _select_atom_link(entry: Any) -> str:
+    """Prefer rel='alternate' (or absent rel) over rel='self' in Atom feeds (2H!)."""
+    links = entry.findall("atom:link", ATOM_NS)
+    fallback = ""
+    for link_el in links:
+        href = (link_el.attrib.get("href") or "").strip()
+        rel = (link_el.attrib.get("rel") or "alternate").strip().lower()
+        if not href:
+            continue
+        if rel == "alternate":
+            return href
+        if not fallback and rel != "self":
+            fallback = href
+    if not fallback and links:
+        fallback = (links[0].attrib.get("href") or "").strip()
+    return fallback
+
+
 def _build_sanitized_feed_item(
     *,
     raw_title: str,
@@ -238,14 +316,7 @@ def _build_sanitized_feed_item(
     published: str,
     prefix: str,
 ) -> dict[str, Any]:
-    title_san = parse_html_content(raw_title, location_prefix=f"{prefix}:title") if raw_title else {
-        "clean_text": "",
-        "stripped_payloads": [],
-        "risk_score": 0.0,
-        "rules_triggered": [],
-        "tainted": False,
-        "status": "PROCESSED",
-    }
+    clean_title, t_stripped, t_risk, t_rules, t_tainted, t_status = _sanitize_feed_title(raw_title, prefix)
     body_san = parse_html_content(raw_body, location_prefix=f"{prefix}:body") if raw_body else {
         "clean_text": "",
         "stripped_payloads": [],
@@ -254,9 +325,8 @@ def _build_sanitized_feed_item(
         "tainted": False,
         "status": "PROCESSED",
     }
-    clean_title = " ".join(title_san["clean_text"].split())
     clean_body = body_san["clean_text"]
-    stripped = [*title_san["stripped_payloads"], *body_san["stripped_payloads"]]
+    stripped = [*t_stripped, *body_san["stripped_payloads"]]
 
     safe_link = _safe_http_url(raw_link)
     if raw_link and safe_link is None:
@@ -270,14 +340,14 @@ def _build_sanitized_feed_item(
         )
 
     risk_score, rules = score_prompt_injection(f"{clean_title}\n{clean_body}", stripped_payloads=stripped)
-    risk_score = round(max(risk_score, float(title_san["risk_score"]), float(body_san["risk_score"])), 3)
-    for r in [*title_san["rules_triggered"], *body_san["rules_triggered"]]:
+    risk_score = round(max(risk_score, t_risk, float(body_san["risk_score"])), 3)
+    for r in [*t_rules, *body_san["rules_triggered"]]:
         if r not in rules:
             rules.append(r)
-    tainted = bool(title_san["tainted"] or body_san["tainted"] or risk_score >= 0.35 or stripped)
+    tainted = bool(t_tainted or body_san["tainted"] or risk_score >= 0.35 or stripped)
     status = (
         "QUARANTINED"
-        if (risk_score >= 0.70 or title_san["status"] == "QUARANTINED" or body_san["status"] == "QUARANTINED")
+        if (risk_score >= 0.70 or t_status == "QUARANTINED" or body_san["status"] == "QUARANTINED")
         else "PROCESSED"
     )
     return {
@@ -294,15 +364,16 @@ def _build_sanitized_feed_item(
 
 
 def parse_rss_or_atom_xml(xml_bytes: bytes) -> list[dict[str, Any]]:
-    """Parse RSS 2.0 or Atom XML via defusedxml, honoring content:encoded and sanitizing every field."""
+    """Parse RSS 2.0 or Atom XML via defusedxml, honoring content:encoded & reporting XML attacks."""
     try:
         root = ET.fromstring(xml_bytes)
+    except DefusedXmlException as exc:
+        return [_hostile_xml_record("rss", exc)]
     except Exception:
         return []
 
     items: list[dict[str, Any]] = []
 
-    # RSS 2.0 <channel><item>
     for item in root.findall(".//item"):
         title = (item.findtext("title") or "").strip()
         link = (item.findtext("link") or "").strip()
@@ -320,15 +391,13 @@ def parse_rss_or_atom_xml(xml_bytes: bytes) -> list[dict[str, Any]]:
             )
         )
 
-    # Atom <entry> fallback
     if not items:
         for entry in root.findall("atom:entry", ATOM_NS):
             title = (entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").strip()
             content = (entry.findtext("atom:content", default="", namespaces=ATOM_NS) or "").strip()
             summary = (entry.findtext("atom:summary", default="", namespaces=ATOM_NS) or "").strip()
             pub = (entry.findtext("atom:updated", default="", namespaces=ATOM_NS) or "").strip()
-            link_el = entry.find("atom:link", ATOM_NS)
-            link = link_el.attrib.get("href", "") if link_el is not None else ""
+            link = _select_atom_link(entry)
             items.append(
                 _build_sanitized_feed_item(
                     raw_title=title,

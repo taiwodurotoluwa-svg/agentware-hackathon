@@ -608,6 +608,15 @@ async def test_live_artifact_fresh_guard_kill_guards_and_upload_safety(tmp_path:
         assert res_multidot.status_code == 200
         assert res_multidot.json()["queued_filename"].lower().startswith("file_con.foo")
 
+        # 2F: Valid UTF-8 file with multi-byte char (— = 3 bytes) straddling byte 4095..4097 MUST pass!
+        utf8_boundary = (b"a" * 4095) + "—boundary ok".encode("utf-8")
+        res_utf8 = await client.post(
+            "/api/v1/inbox/upload",
+            headers={"X-LitSentinel-Client": "ui"},
+            files={"file": ("utf8_edge.txt", utf8_boundary, "text/plain")},
+        )
+        assert res_utf8.status_code == 200
+
         res_dup = await client.post(
             "/api/v1/inbox/upload",
             headers={"X-LitSentinel-Client": "ui"},
