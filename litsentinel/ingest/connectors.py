@@ -108,6 +108,7 @@ def save_quarantine_forensics(
     """Write a SecretScrubber-cleaned forensic JSON dump inside quarantine/."""
     settings.quarantine_root.mkdir(parents=True, exist_ok=True)
     safe_dest = assert_path_in_jail(settings.quarantine_root / f"{artifact_id}.json", settings.quarantine_root)
+    clean_full_scrubbed = scrubber.scrub_text(str(parsed.get("clean_text", "")))
     report = scrubber.scrub_obj(
         {
             "artifact_id": artifact_id,
@@ -120,7 +121,7 @@ def save_quarantine_forensics(
             "error_code": parsed.get("error_code"),
             "rules_triggered": parsed.get("rules_triggered", []),
             "stripped_payloads": parsed.get("stripped_payloads", []),
-            "clean_excerpt": str(parsed.get("clean_text", ""))[:1500],
+            "clean_excerpt": clean_full_scrubbed[:1500],
             "metadata": parsed.get("metadata", {}),
         }
     )

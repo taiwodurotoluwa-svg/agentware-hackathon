@@ -44,18 +44,27 @@ from litsentinel.integrity.blast_radius import (
     apply_retroactive_zombie_sweep,
     query_vault_citations,
 )
-from litsentinel.integrity.deadlines import normalize_deadline_event, stage_and_resolve_deadline
+from litsentinel.integrity.deadlines import (
+    normalize_deadline_event,
+    sanitize_submission_url,
+    stage_and_resolve_deadline,
+)
 from litsentinel.integrity.oracles import (
     OracleClient,
     OracleVerdict,
     apply_oracle_retraction_status,
     normalize_doi,
 )
-from litsentinel.integrity.verifier import BM25ClaimRetriever, QuoteVerifier, detect_claim_relation
+from litsentinel.integrity.verifier import (
+    BM25ClaimRetriever,
+    QuoteVerifier,
+    detect_claim_relation,
+    normalize_quote_text,
+)
 from litsentinel.models import BudgetSnapshot
 from litsentinel.security.audit import AuditChain, AuditRegistry, verify_audit_log
 from litsentinel.security.kill import KillCoordinator, KillSwitchTripped
-from litsentinel.security.policy import PolicyDeniedError, PolicyEngine, sanitize_citekey
+from litsentinel.security.policy import PolicyDeniedError, PolicyEngine, assert_path_in_jail, sanitize_citekey
 from litsentinel.security.scrubber import SecretScrubber
 from litsentinel.security.ssrf import SafeHttpFetcher
 from litsentinel.sim_runner import regenerate_derived_files
@@ -119,7 +128,7 @@ class StagePaperUpsertArgs(_ToolArgsBase):
     paper_meta: dict[str, Any] | None = None
     citekey: str | None = None
     title: str | None = None
-    authors: list[str] | None = None
+    authors: list[str] | str | None = None
     year: int | None = None
     doi: str | None = None
     arxiv_id: str | None = None
@@ -192,11 +201,65 @@ ALLOWED TOOLS & EXACT ARG SCHEMAS:
 - fetch_arxiv_record: {"arxiv_id": "YYMM.NNNNN"}
 - stage_paper_upsert: {"title": str, "citekey": str, "authors": [str], "year": int, "doi": str|null, "venue": str} (or {"paper_meta": {...}})
 - stage_zombie_citation_flag: {"detected_via": "retroactive_sweep"|"ingestion"}
-- stage_claim_relation: {"new_claim_id": str|null, "candidate_claim_ids": [str]|null} (ID selectors only; must run after stage_paper_upsert)
+- stage_claim_relation: {} (or {"new_claim_id": str|null, "candidate_claim_ids": [str]|null}; ID selectors only; must run after stage_paper_upsert)
 - stage_deadline_upsert: {"event_name": str, "deadline_iso": "YYYY-MM-DD", "verbatim_quote": str, "timezone": str, "deadline_type": str|null}
 - request_human_approval: {"tool_name": "send_external_email"|"delete_vault_record", "proposed_action": str, "payload": {...}, "rationale": str}
 - quarantine_artifact: {"reason": str, "rules_triggered": [str]}
 - finish_item: {}"""
+
+_MONTH_NUM_TO_PATTERNS: dict[int, tuple[str, ...]] = {
+    1: ("january", "jan"),
+    2: ("february", "feb"),
+    3: ("march", "mar"),
+    4: ("april", "apr"),
+    5: ("may",),
+    6: ("june", "jun"),
+    7: ("july", "jul"),
+    8: ("august", "aug"),
+    9: ("september", "sept", "sep"),
+    10: ("october", "oct"),
+    11: ("november", "nov"),
+    12: ("december", "dec"),
+}
+
+
+def _coerce_authors(raw: Any) -> list[str]:
+    """Safely normalize string or list author fields to list[str] so BibTeX never splits chars (Major #6)."""
+    if isinstance(raw, str):
+        parts = [p.strip() for p in re.split(r"\s*(?:,|;|\band\b)\s*", raw) if p.strip()]
+        return parts or ["Unknown Author"]
+    if isinstance(raw, (list, tuple)):
+        out: list[str] = []
+        for item in raw:
+            s = str(item or "").strip()
+            if s:
+                out.append(s)
+        return out or ["Unknown Author"]
+    return ["Unknown Author"]
+
+
+def _is_date_grounded_in_text(validated_iso: str, clean_text: str) -> bool:
+    """Confirm that an ISO date YYYY-MM-DD actually appears (in ISO, natural month/day, or numeric form) in clean_text."""
+    if not clean_text:
+        return False
+    if validated_iso in clean_text:
+        return True
+    try:
+        dt = date.fromisoformat(validated_iso)
+    except ValueError:
+        return False
+    m_alts = "|".join(_MONTH_NUM_TO_PATTERNS[dt.month])
+    d = dt.day
+    m = dt.month
+    y2 = f"{dt.year % 100:02d}"
+    patterns = (
+        rf"\b(?:{m_alts})\.?\s+0?{d}(?:st|nd|rd|th)?\b",
+        rf"\b0?{d}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{m_alts})\.?\b",
+        rf"\b0?{m}[/.-]0?{d}[/.-](?:{dt.year}|{y2})\b",
+        rf"\b0?{d}[/.-]0?{m}[/.-](?:{dt.year}|{y2})\b",
+        rf"\b{dt.year}[/.-]0?{m}[/.-]0?{d}\b",
+    )
+    return any(re.search(pat, clean_text, re.IGNORECASE) for pat in patterns)
 
 
 def _neutralize_fence_tags(text: str) -> str:
@@ -376,6 +439,21 @@ class PatrolRunner:
                         budget=budget.model_dump(),
                         counts=self.vault_store.counts(),
                     )
+                    # Write RUN_STARTED at seq=0 BEFORE ready_fut so killing during Phase 1 POLL ALWAYS preserves
+                    # watchlist_sha256 + pre_manifest_sha256 at seq=0 (Blocker #4)!
+                    start_entry = await audit.append(
+                        event_type="RUN_STARTED",
+                        stage="POLL",
+                        summary=f"Patrol {run_id} started in {mode} mode ({provider_used})",
+                        details={
+                            "mode": mode,
+                            "provider": provider_used,
+                            "watchlist_sha256": self.watchlist.sha256,
+                            "vault_pre_manifest_sha256": pre_manifest,
+                        },
+                        budget_snapshot=budget,
+                    )
+                    self.sse_broker.publish(run_id, "audit", start_entry, audit_seq=start_entry["seq"])
                 else:
                     # Single-pass resume budget restoration + optional single extension (Audit Pass-2 #5!)
                     run_row = self.control_store.get_run(run_id)
@@ -456,6 +534,7 @@ class PatrolRunner:
                     audit=audit,
                     snapshot_path=snap_path,
                     budget=budget,
+                    llm_calls_used=budget_guard.llm_calls_used,
                 )
                 if ready_fut is not None and not ready_fut.done():
                     ready_fut.set_result(None)
@@ -471,8 +550,9 @@ class PatrolRunner:
                     ready_fut.set_exception(init_exc)
                 return
 
-            # --- Phase 1: Async POLL discovery (kill-responsive, outside run_lock!) ---
-            if not resuming:
+            # --- Phase 1: Async POLL discovery (kill-responsive, outside run_lock; also runs on resume if killed pre-discovery, Blocker #4!) ---
+            needs_discovery = (not resuming) or (self.control_store.count_queue_items(run_id) == 0)
+            if needs_discovery:
                 await self._emit_stage(run_id, "POLL", None, f"Discovering {mode} patrol inputs")
                 self.kill_coordinator.assert_alive()
                 queue_rows = await self._discover_queue(run_id, mode, max_items, fetcher if online_mode else None)
@@ -485,20 +565,19 @@ class PatrolRunner:
                     items_total=len(queue_rows),
                     budget_snapshot=budget.model_dump(),
                 )
-                entry = await audit.append(
-                    event_type="RUN_STARTED",
+                disc_entry = await audit.append(
+                    event_type="QUEUE_DISCOVERED",
                     stage="POLL",
-                    summary=f"Patrol {run_id} started in {mode} mode ({provider_used}) with {len(queue_rows)} item(s)",
+                    summary=f"Discovered {len(queue_rows)} item(s) in {mode} mode",
                     details={
                         "mode": mode,
                         "provider": provider_used,
-                        "watchlist_sha256": self.watchlist.sha256,
-                        "vault_pre_manifest_sha256": pre_manifest,
                         "items_discovered": len(queue_rows),
+                        "resumed_discovery": resuming,
                     },
                     budget_snapshot=budget,
                 )
-                self.sse_broker.publish(run_id, "audit", entry, audit_seq=entry["seq"])
+                self.sse_broker.publish(run_id, "audit", disc_entry, audit_seq=disc_entry["seq"])
                 self.sse_broker.publish(run_id, "budget", budget.model_dump())
 
             halted_reason: str | None = None
@@ -517,7 +596,11 @@ class PatrolRunner:
                 source_type = str(row["source_type"])
                 local_path = Path(str(row["local_path"]))
                 self.control_store.set_queue_status(q_id, "IN_PROGRESS", increment_attempts=True)
-                self.kill_coordinator.update_live_context(budget=budget, current_item=source_uri)
+                self.kill_coordinator.update_live_context(
+                    budget=budget,
+                    current_item=source_uri,
+                    llm_calls_used=budget_guard.llm_calls_used,
+                )
 
                 try:
                     item_status, sections = await self._process_queue_item(
@@ -547,7 +630,11 @@ class PatrolRunner:
                     budget.items_quarantined += 1
                 budget.items_done += 1
                 budget.elapsed_sec = _elapsed_now()
-                self.kill_coordinator.update_live_context(budget=budget, current_item=None)
+                self.kill_coordinator.update_live_context(
+                    budget=budget,
+                    current_item=None,
+                    llm_calls_used=budget_guard.llm_calls_used,
+                )
                 self.sse_broker.publish(run_id, "budget", budget.model_dump())
                 if sections:
                     self.sse_broker.publish(run_id, "vault_updated", {"sections": sorted(sections)})
@@ -728,24 +815,53 @@ class PatrolRunner:
                 # Per-run cache dir so starting Live Run B NEVER clobbers resumable files of Killed Run A (Audit #8!)
                 cache_dir = self.settings.live_feed_cache_root / sanitize_citekey(run_id)
                 cache_dir.mkdir(parents=True, exist_ok=True)
+                arxiv_limit = min(self.watchlist.arxiv_max_results, max(1, max_items))
 
-                for q in self.watchlist.arxiv_queries[:2]:
+                for q_idx, q in enumerate(self.watchlist.arxiv_queries[:5]):
                     self.kill_coordinator.assert_alive()
                     try:
-                        records = await fetch_arxiv_feed(fetcher, query=q, max_results=3)
-                        for rec in records:
-                            aid_hash = hashlib.sha256(str(rec["arxiv_id"]).encode("utf-8")).hexdigest()[:10]
-                            fname = f"arxiv_{sanitize_citekey(rec['arxiv_id'])}_{aid_hash}.txt"
+                        records = await fetch_arxiv_feed(fetcher, query=q, max_results=arxiv_limit)
+                        for r_idx, rec in enumerate(records):
+                            raw_aid = str(rec.get("arxiv_id") or "")
+                            stable_seed = f"{q}:{r_idx}:{raw_aid or rec.get('title') or ''}"
+                            aid_hash = hashlib.sha256(stable_seed.encode("utf-8")).hexdigest()[:10]
+                            safe_aid = sanitize_citekey(raw_aid or f"arxiv_q{q_idx}_{r_idx}")
+                            fname = f"arxiv_{safe_aid}_{aid_hash}.txt"
                             fpath = cache_dir / fname
                             fpath.write_text(
-                                f"Title: {rec['title']}\nAuthors: {', '.join(rec['authors'])}\n"
-                                f"arXiv:{rec['arxiv_id']}\nDOI: {rec.get('doi') or ''}\n\n{rec['summary']}\n",
+                                f"Title: {rec.get('title') or ''}\n"
+                                f"Authors: {', '.join(rec.get('authors') or [])}\n"
+                                f"arXiv:{raw_aid}\nDOI: {rec.get('doi') or ''}\n"
+                                f"Query: {q}\n\n{rec.get('summary') or ''}\n",
+                                encoding="utf-8",
+                            )
+                            # Persist feed-level quarantine/taint sidecar so XXE/CSS threats are NEVER lost (Blocker #2B!)
+                            feed_rules = list(rec.get("rules_triggered") or [])
+                            sidecar = {
+                                "status": str(rec.get("status") or "PROCESSED"),
+                                "tainted": bool(rec.get("tainted", False)),
+                                "risk_score": float(rec.get("risk_score", 0.0)),
+                                "rules_triggered": feed_rules,
+                                "stripped_payloads": list(rec.get("stripped_payloads") or []),
+                                "quarantine_reason": (
+                                    f"Hostile arXiv feed payload ({', '.join(feed_rules[:3])})"
+                                    if rec.get("status") == "QUARANTINED"
+                                    else None
+                                ),
+                                "error_code": (
+                                    "ERR_HOSTILE_XML_DEFUSED"
+                                    if "ERR_HOSTILE_XML_DEFUSED" in feed_rules
+                                    else None
+                                ),
+                            }
+                            fpath.with_suffix(".meta.json").write_text(
+                                json.dumps(sidecar, indent=2, sort_keys=True),
                                 encoding="utf-8",
                             )
                             discovered.append(
                                 {
                                     "source_type": "arxiv",
-                                    "source_uri": rec.get("source_uri") or fname,
+                                    "source_uri": rec.get("source_uri") or f"arxiv:{q}#{r_idx}",
                                     "local_path": str(fpath),
                                     "modality": "transcript",
                                 }
@@ -754,23 +870,47 @@ class PatrolRunner:
                         raise
                     except Exception:
                         continue
-                for feed_url in self.watchlist.rss_feeds[:2]:
+                for feed_url in self.watchlist.rss_feeds[:5]:
                     self.kill_coordinator.assert_alive()
                     try:
                         items = await fetch_rss_feed(fetcher, url=feed_url)
-                        for item in items[:3]:
-                            stable_key = str(item.get("link") or item.get("title") or feed_url)
-                            item_hash = hashlib.sha256(f"{feed_url}:{stable_key}".encode("utf-8")).hexdigest()[:12]
+                        for i_idx, item in enumerate(items[:5]):
+                            stable_key = str(item.get("link") or item.get("title") or f"{feed_url}#{i_idx}")
+                            item_hash = hashlib.sha256(f"{feed_url}:{i_idx}:{stable_key}".encode("utf-8")).hexdigest()[:12]
                             fname = f"rss_{item_hash}.txt"
                             fpath = cache_dir / fname
                             fpath.write_text(
-                                f"Subject: {item['title']}\nLink: {item.get('link') or ''}\n\n{item['clean_text']}\n",
+                                f"Subject: {item.get('title') or ''}\n"
+                                f"Link: {item.get('link') or ''}\n"
+                                f"Feed: {feed_url}\n\n{item.get('clean_text') or ''}\n",
+                                encoding="utf-8",
+                            )
+                            feed_rules = list(item.get("rules_triggered") or [])
+                            sidecar = {
+                                "status": str(item.get("status") or "PROCESSED"),
+                                "tainted": bool(item.get("tainted", False)),
+                                "risk_score": float(item.get("risk_score", 0.0)),
+                                "rules_triggered": feed_rules,
+                                "stripped_payloads": list(item.get("stripped_payloads") or []),
+                                "quarantine_reason": (
+                                    f"Hostile RSS/Atom feed payload ({', '.join(feed_rules[:3])})"
+                                    if item.get("status") == "QUARANTINED"
+                                    else None
+                                ),
+                                "error_code": (
+                                    "ERR_HOSTILE_XML_DEFUSED"
+                                    if "ERR_HOSTILE_XML_DEFUSED" in feed_rules
+                                    else None
+                                ),
+                            }
+                            fpath.with_suffix(".meta.json").write_text(
+                                json.dumps(sidecar, indent=2, sort_keys=True),
                                 encoding="utf-8",
                             )
                             discovered.append(
                                 {
                                     "source_type": "rss",
-                                    "source_uri": item.get("link") or feed_url,
+                                    "source_uri": item.get("link") or f"{feed_url}#{i_idx}",
                                     "local_path": str(fpath),
                                     "modality": "transcript",
                                 }
@@ -883,6 +1023,43 @@ class PatrolRunner:
         parse_ms = max(1, int((time.perf_counter() - t_parse) * 1000))
         self.kill_coordinator.assert_alive()
 
+        # Merge feed-level security sidecar monotonically so XXE/CSS-hidden feed threats are NEVER downgraded (Blocker #2B!)
+        if source_type in {"arxiv", "rss"}:
+            sidecar_path = local_path.with_suffix(".meta.json")
+            try:
+                safe_sidecar = assert_path_in_jail(sidecar_path, self.settings.live_feed_cache_root)
+            except PolicyDeniedError:
+                safe_sidecar = None
+            if safe_sidecar is not None and safe_sidecar.is_file():
+                try:
+                    meta_sec = json.loads(safe_sidecar.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    meta_sec = None
+                if isinstance(meta_sec, dict):
+                    if meta_sec.get("status") == "QUARANTINED":
+                        parsed["status"] = "QUARANTINED"
+                    if meta_sec.get("tainted"):
+                        parsed["tainted"] = True
+                    parsed["risk_score"] = max(
+                        float(parsed.get("risk_score", 0.0)),
+                        float(meta_sec.get("risk_score", 0.0)),
+                    )
+                    merged_rules = list(parsed.get("rules_triggered") or [])
+                    for r in meta_sec.get("rules_triggered") or []:
+                        if r not in merged_rules:
+                            merged_rules.append(r)
+                    parsed["rules_triggered"] = merged_rules
+                    merged_stripped = list(parsed.get("stripped_payloads") or [])
+                    merged_stripped.extend(meta_sec.get("stripped_payloads") or [])
+                    parsed["stripped_payloads"] = merged_stripped
+                    if parsed.get("status") == "QUARANTINED" and not parsed.get("quarantine_reason"):
+                        parsed["quarantine_reason"] = meta_sec.get("quarantine_reason") or "Hostile feed payload quarantined"
+                    if meta_sec.get("error_code") and not parsed.get("error_code"):
+                        parsed["error_code"] = meta_sec["error_code"]
+
+        # Scrub full clean_text ONCE before slicing anywhere (prevents leaking prefix of secrets straddling slice boundaries, Major #5B!)
+        scrubbed_clean_text = self.scrubber.scrub_text(str(parsed.get("clean_text") or ""))
+
         sha = str(parsed.get("sha256") or hashlib.sha256(f"{source_uri}:{queue_id}".encode("utf-8")).hexdigest())
         art_id = f"art_{sha[:12]}"
         modality = str(parsed.get("modality") or "unknown")
@@ -917,7 +1094,7 @@ class PatrolRunner:
             scrubbed_stripped = self.scrubber.scrub_obj(parsed.get("stripped_payloads") or [])
             rules = list(parsed.get("rules_triggered") or [])
             reason = self.scrubber.scrub_text(str(parsed.get("quarantine_reason") or "High-risk artifact quarantined"))
-            clean_excerpt = self.scrubber.scrub_text(str(parsed.get("clean_text") or "")[:1500])
+            clean_excerpt = scrubbed_clean_text[:1500]
             raw_preview = self.scrubber.scrub_text(
                 f"{source_uri} — {len(scrubbed_stripped)} hidden/hostile payload(s) stripped"
             )
@@ -973,8 +1150,8 @@ class PatrolRunner:
                 "tainted": 1 if state.tainted else 0,
                 "risk_score": float(parsed.get("risk_score", 0.0)),
                 "quarantine_reason": None,
-                "raw_preview_redacted": self.scrubber.scrub_text(str(parsed.get("clean_text") or "")[:400]),
-                "sanitized_preview": self.scrubber.scrub_text(str(parsed.get("clean_text") or "")[:1500]),
+                "raw_preview_redacted": scrubbed_clean_text[:400],
+                "sanitized_preview": scrubbed_clean_text[:1500],
                 "stripped_payloads_json": json.dumps(self.scrubber.scrub_obj(parsed.get("stripped_payloads") or [])),
                 "policy_rules_triggered_json": json.dumps(list(parsed.get("rules_triggered") or [])),
                 "ingested_at": now,
@@ -996,14 +1173,19 @@ class PatrolRunner:
                 budget_guard=budget_guard,
             )
 
+            # Immediately sync live spend & check Kill Switch + full post-LLM budget ceilings (Major #3!)
+            budget.elapsed_sec = elapsed_fn()
+            self.kill_coordinator.update_live_context(
+                budget=budget,
+                current_item=source_uri,
+                llm_calls_used=budget_guard.llm_calls_used,
+            )
+            self.kill_coordinator.assert_alive()
+
             if action == "finish_item":
                 break
 
-            # Strict post-LLM ceiling check so a costly/over-budget LLM call never executes a mutating tool (Low #2!)
-            if budget.tokens_used > budget.tokens_max:
-                raise BudgetExceededError(f"Token ceiling exceeded ({budget.tokens_used}/{budget.tokens_max})", "tokens")
-            if budget.cost_usd > budget.cost_max:
-                raise BudgetExceededError(f"Cost ceiling exceeded (${budget.cost_usd:.4f}/${budget.cost_max:.4f})", "cost")
+            budget_guard.assert_post_llm_within_budget(budget)
 
             # Canonicalize validated args BEFORE loop-detector hashing so ignored extra keys cannot evade loop detection (Audit #6!)
             canonical_for_loop: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {"_raw": raw_args}
@@ -1144,7 +1326,10 @@ class PatrolRunner:
         art_tag = f"untrusted_artifact_{nonce}"
         claim_tag = f"untrusted_stored_claim_{nonce}"
 
-        safe_clean = self.scrubber.scrub_text(_neutralize_fence_tags(str(state.parsed.get("clean_text") or "")[:2500]))
+        # Scrub full clean_text BEFORE slicing [:2500] so secrets straddling byte 2500 never leak prefixes (Major #5B!)
+        safe_clean = _neutralize_fence_tags(
+            self.scrubber.scrub_text(str(state.parsed.get("clean_text") or ""))
+        )[:2500]
         safe_obs = self.scrubber.scrub_obj(state.observations[-4:])
         stored_blocks = [
             f'<{claim_tag} id="{c.get("claim_id")}" trust="DATA_ONLY">'
@@ -1310,6 +1495,16 @@ class PatrolRunner:
             assert isinstance(args, StageZombieCitationFlagArgs)
             if state.oracle_verdict is None or state.oracle_verdict.status not in ZOMBIE_TRIGGER_STATUSES:
                 raise ValueError("Cannot stage zombie citation flag without an oracle-confirmed RETRACTED/EXPRESSION_OF_CONCERN verdict")
+            # If live LLM invoked stage_zombie_citation_flag out-of-order before query_vault_citations, run query inline (Major #6!)
+            if "query_vault_refs" not in state.completed_steps:
+                hits = query_vault_citations(
+                    self.settings.vault_db_path,
+                    doi=state.oracle_verdict.doi,
+                    title=state.oracle_verdict.title,
+                    author=state.oracle_verdict.first_author,
+                )
+                state.vault_citation_hits = hits
+                state.completed_steps.add("query_vault_refs")
             detected_via = args.detected_via or "retroactive_sweep"
             bundle.zombie_sweeps.append((state.oracle_verdict, detected_via))
             bundle.updated_sections.add("papers")
@@ -1343,8 +1538,18 @@ class PatrolRunner:
             assert isinstance(args, VerifyVerbatimQuotesArgs)
             await self._emit_stage(run_id, "VERIFY", art_id, "Verifying verbatim quotes deterministically")
             raw_claims = args.claims if args.claims is not None else state.candidate_claims
+            normalized_claims: list[dict[str, Any]] = []
+            for item in raw_claims:
+                if not isinstance(item, dict):
+                    continue
+                c = dict(item)
+                vq = str(c.get("verbatim_quote") or c.get("quote") or "").strip()
+                ct = str(c.get("claim_text") or c.get("claim") or vq).strip()
+                c["verbatim_quote"] = vq
+                c["claim_text"] = ct
+                normalized_claims.append(c)
             verified, rejected = self.quote_verifier.filter_claims(
-                list(raw_claims),
+                normalized_claims,
                 pages=state.parsed.get("pages"),
                 full_text=str(state.parsed.get("clean_text") or ""),
             )
@@ -1403,13 +1608,14 @@ class PatrolRunner:
 
             paper_id = f"pap_{art_id.removeprefix('art_')}"
             citekey = sanitize_citekey(str(meta.get("citekey") or "paper_item"))
+            authors_list = _coerce_authors(meta.get("authors"))
             verdict = state.paper_verdict
             bundle.paper_row = {
                 "paper_id": paper_id,
                 "artifact_id": art_id,
                 "citekey": citekey,
                 "title": self.scrubber.scrub_text(str(meta.get("title") or "Untitled Paper")),
-                "authors_json": json.dumps(self.scrubber.scrub_obj(meta.get("authors") or ["Unknown Author"])),
+                "authors_json": json.dumps(self.scrubber.scrub_obj(authors_list)),
                 "year": int(meta.get("year") or datetime.now(timezone.utc).year),
                 "doi": normalize_doi(meta.get("doi")),
                 "arxiv_id": meta.get("arxiv_id"),
@@ -1491,7 +1697,15 @@ class PatrolRunner:
                 )
             bundle.updated_sections.add("papers")
             state.completed_steps.add("stage_paper")
-            state.observations.append({"tool": action, "paper_id": paper_id, "citekey": citekey, "claims": len(bundle.verified_claims)})
+            state.observations.append(
+                {
+                    "tool": action,
+                    "paper_id": paper_id,
+                    "citekey": citekey,
+                    "claims": len(bundle.verified_claims),
+                    "claim_ids": [c["claim_id"] for c in bundle.verified_claims[:3]],
+                }
+            )
             budget_guard.record_tool_success()
 
             # Defer VAULT_PAPER_COMMITTED until _commit_bundle commits and resolves final disambiguated citekey! (Audit #3)
@@ -1526,8 +1740,8 @@ class PatrolRunner:
             if "stage_paper" not in state.completed_steps or bundle.paper_row is None:
                 raise ValueError("stage_claim_relation requires stage_paper_upsert to run first so verified claims have claim_ids")
 
-            # Strict ID-only resolution against trusted verified_claims & vault_claim_hits (Audit Pass-2 #2!)
-            verified_by_id = {str(c["claim_id"]): c for c in state.verified_claims if c.get("claim_id")}
+            # Strict ID-only resolution against staged bundle.verified_claims & state.vault_claim_hits (Blocker #3!)
+            verified_by_id = {str(c["claim_id"]): c for c in bundle.verified_claims if c.get("claim_id")}
             hits_by_id = {str(h["claim_id"]): h for h in state.vault_claim_hits if h.get("claim_id")}
 
             if args.claim_text is not None:
@@ -1547,8 +1761,8 @@ class PatrolRunner:
                 if args.new_claim.get("claim_text") is not None and str(args.new_claim["claim_text"]) != str(trusted_new["claim_text"]):
                     raise ValueError("Untrusted new_claim.claim_text does not match verified source claim")
                 selected_new = trusted_new
-            elif state.verified_claims:
-                selected_new = state.verified_claims[0]
+            elif bundle.verified_claims:
+                selected_new = bundle.verified_claims[0]
 
             if selected_new is None or not selected_new.get("claim_id"):
                 raise ValueError("stage_claim_relation requires a staged verified claim with a valid claim_id")
@@ -1671,6 +1885,26 @@ class PatrolRunner:
             except ValueError as exc:
                 raise ValueError(f"Invalid calendar date in deadline_iso {raw_iso!r}: {exc}") from exc
             dl["deadline_iso"] = validated_iso
+            # Sanitize submission_url to http/https only (blocks javascript: Stored XSS, Major #2!)
+            dl["submission_url"] = sanitize_submission_url(dl.get("submission_url"))
+
+            clean_src = str(state.parsed.get("clean_text") or "")
+            if not _is_date_grounded_in_text(validated_iso, clean_src):
+                raise ValueError(
+                    f"Deadline date {validated_iso} is not grounded in source artifact text"
+                )
+            explicit_quote = str(dl.get("verbatim_quote") or "").strip()
+            if explicit_quote:
+                norm_q = normalize_quote_text(explicit_quote)
+                norm_src = normalize_quote_text(clean_src)
+                if norm_q and norm_q not in norm_src:
+                    vq_res = self.quote_verifier.verify_quote(
+                        explicit_quote,
+                        pages=state.parsed.get("pages"),
+                        full_text=clean_src,
+                    )
+                    if not vq_res.verified:
+                        raise ValueError("Deadline verbatim_quote is not grounded in source artifact text")
 
             event_name = str(dl.get("event_name") or "Conference Deadline")
             slug, _venue, _yr, dtype = normalize_deadline_event(
@@ -1681,7 +1915,7 @@ class PatrolRunner:
             dl.setdefault("canonical_event_slug", slug)
             dl.setdefault("deadline_type", dtype)
             dl.setdefault("event_name", event_name)
-            dl.setdefault("verbatim_quote", str(state.parsed.get("clean_text") or "")[:300])
+            dl.setdefault("verbatim_quote", self.scrubber.scrub_text(clean_src)[:300])
 
             bundle.deadlines.append(dl)
             bundle.updated_sections.add("deadlines")

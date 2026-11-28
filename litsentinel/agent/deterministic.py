@@ -26,6 +26,9 @@ _EMAIL_ADDR_RE = re.compile(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})
 _REF_LINE_RE = re.compile(
     r"^\s*(?:\[\d+\]|\d+\.)\s*(?P<authors>[^()]{2,120}?)\s*\((?P<year>19\d{2}|20\d{2})\)\.?\s*(?P<title>[^.]{8,220})\.",
 )
+_REF_IEEE_LINE_RE = re.compile(
+    r"^\s*(?:\[\d+\]|\d+\.)\s*(?P<authors>(?:[A-Z]\.\s*){0,3}[A-Z][A-Za-z\-]+(?:(?:,\s*|\s+and\s+)(?:[A-Z]\.\s*)*[A-Z][A-Za-z\-]+|\s+et\s+al\.?)?)\.\s*(?P<title>[^.]{8,220})\.",
+)
 _QUOTED_TITLE_RE = re.compile(r"['\"“]([^'\"”]{10,180})['\"”]")
 _BY_AUTHOR_RE = re.compile(r"\bby\s+([A-Z][A-Za-z.\-\s]{1,50}?)(?:\s+et\s+al\.?)?\s*(?:\((19\d{2}|20\d{2})\)|[.,;]|$)")
 _PAREN_AUTHOR_RE = re.compile(r"\(([A-Z][A-Za-z\-]+)\s+et\s+al\.?,?\s*(19\d{2}|20\d{2})\)")
@@ -120,7 +123,7 @@ def extract_references(parsed: dict[str, Any]) -> list[dict[str, Any]]:
         ln = raw_ln.strip()
         if not ln:
             continue
-        m = _REF_LINE_RE.match(ln)
+        m = _REF_LINE_RE.match(ln) or _REF_IEEE_LINE_RE.match(ln)
         if not m:
             continue
         ref_authors = m.group("authors").strip()

@@ -95,14 +95,16 @@ def regenerate_derived_files(settings: Settings, scrubber: SecretScrubber) -> No
         entry_lines.append("}")
         bib_blocks.append("\n".join(entry_lines))
 
-        fm = {
-            "citekey": citekey,
-            "title": paper["title"],
-            "year": paper.get("year"),
-            "doi": paper.get("doi"),
-            "retraction_status": paper.get("retraction_status"),
-            "zombie_citations_count": paper.get("zombie_citations_count", 0),
-        }
+        fm = scrubber.scrub_obj(
+            {
+                "citekey": citekey,
+                "title": paper["title"],
+                "year": paper.get("year"),
+                "doi": paper.get("doi"),
+                "retraction_status": paper.get("retraction_status"),
+                "zombie_citations_count": paper.get("zombie_citations_count", 0),
+            }
+        )
         yaml_header = yaml.safe_dump(fm, sort_keys=True, allow_unicode=True).strip()
         body_lines = [
             f"# {paper['title']}",

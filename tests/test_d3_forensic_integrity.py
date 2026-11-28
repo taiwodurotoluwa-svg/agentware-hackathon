@@ -890,3 +890,79 @@ async def test_pass2_p0_p1_p2_p3_forensic_integrity_regressions(tmp_path: Path) 
     )
     sync_retraction_index_from_csv(bom_csv_reinstate, index_db)
     assert offline_oracle.lookup_local_index(doi="10.5555/bom-reinstated") is None
+
+
+@pytest.mark.asyncio
+async def test_cross_module_openalex_first_author_deadline_url_xss_and_polarity(tmp_path: Path) -> None:
+    """Blocker #6, Major #2 & Low #4: OpenAlex authorships[0] failover, javascript: URL stripped, extra polarity guards."""
+    # Low #4: Crossref 503 -> OpenAlex failover extracts authorships[0].author.display_name when caller omits author
+    index_db = tmp_path / "rw_oa.db"
+    build_index(index_db)
+    policy = PolicyEngine(load_watchlist(tmp_path / "missing.yaml"))
+
+    def _oa_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.crossref.org":
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json={
+                "id": "https://openalex.org/W999",
+                "title": "Retracted Multi-Center Study",
+                "is_retracted": True,
+                "publication_year": 2024,
+                "authorships": [{"author": {"display_name": "Ada Lovelace"}}],
+            },
+        )
+
+    async with SafeHttpFetcher(policy=policy, transport=httpx.MockTransport(_oa_handler)) as fetcher:
+        oracle = OracleClient(local_index_path=index_db, fetcher=fetcher, online=True)
+        verdict = await oracle.check_retraction_oracle(doi="10.5555/oa-failover-author")
+        assert verdict.status == "RETRACTED"
+        assert verdict.source == "openalex"
+        assert verdict.first_author == "Ada Lovelace"
+        assert verdict.fallback_used is True
+
+    # Major #2: stage_and_resolve_deadline strips javascript: submission_url while keeping https:
+    cfg = Settings.from_root(tmp_path)
+    cfg.ensure_dirs()
+    init_databases(cfg.control_db_path, cfg.vault_db_path)
+    now = utc_now_iso()
+    with db_session(cfg.vault_db_path) as conn:
+        conn.execute(
+            "INSERT INTO artifacts (artifact_id, run_id, modality, source_type, source_uri, sha256, status, ingested_at) VALUES ('a_xss', 'r1', 'email', 'watch_folder', 'cfp.eml', 'sha_xss', 'PROCESSED', ?)",
+            (now,),
+        )
+    stage_and_resolve_deadline(
+        cfg.vault_db_path,
+        source_artifact_id="a_xss",
+        event_name="ICML 2027 Main Track",
+        deadline_iso="2027-02-04",
+        verbatim_quote="ICML 2027 due February 4, 2027",
+        submission_url="javascript:alert(1)",
+        reference_date=date(2026, 11, 28),
+    )
+    stage_and_resolve_deadline(
+        cfg.vault_db_path,
+        source_artifact_id="a_xss",
+        event_name="NeurIPS 2027 Main Track",
+        deadline_iso="2027-05-15",
+        verbatim_quote="NeurIPS 2027 due May 15, 2027",
+        submission_url="https://openreview.net/group?id=NeurIPS.cc/2027",
+        reference_date=date(2026, 11, 28),
+    )
+    with db_session(cfg.vault_db_path) as conn:
+        urls = {r["canonical_event_slug"]: r["submission_url"] for r in conn.execute("SELECT canonical_event_slug, submission_url FROM deadlines").fetchall()}
+    assert urls["icml_2027_submission"] is None
+    assert urls["neurips_2027_submission"] == "https://openreview.net/group?id=NeurIPS.cc/2027"
+
+    # Blocker #6: Additional scientific polarity reversals rejected
+    qv = QuoteVerifier()
+    assert qv.verify_quote(
+        "The protocol yielded improved renal outcomes across all four clinical validation cohorts.",
+        pages=[{"page_number": 1, "text": "The protocol yielded impaired renal outcomes across all four clinical validation cohorts."}],
+    ).verified is False
+    assert qv.verify_quote(
+        "Adverse events were likely under standard dosing across all four clinical validation cohorts.",
+        pages=[{"page_number": 1, "text": "Adverse events were unlikely under standard dosing across all four clinical validation cohorts."}],
+    ).verified is False
+

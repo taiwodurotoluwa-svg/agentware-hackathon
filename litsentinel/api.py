@@ -464,7 +464,8 @@ def create_app(
                 )
 
             pending = control_store.get_pending_queue(run_id)
-            if not pending:
+            total_queued = control_store.count_queue_items(run_id)
+            if not pending and total_queued > 0:
                 raise HTTPException(status_code=409, detail=f"Run '{run_id}' has 0 pending items left")
 
             extend_pct = (
@@ -669,6 +670,14 @@ def create_app(
                     exec_path_rel = to_posix_rel(out_file, cfg.project_root)
 
                 elif tool_name == "delete_vault_record":
+                    if kill_coordinator.active_run_id is not None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"Cannot execute delete_vault_record while patrol "
+                                f"'{kill_coordinator.active_run_id}' is RUNNING (would break Mode 2 rollback atomicity)"
+                            ),
+                        )
                     raw_citekey = str((appr.get("payload") or {}).get("citekey", "")).strip()
                     if not raw_citekey or "/" in raw_citekey or "\\" in raw_citekey or ".." in raw_citekey:
                         raise HTTPException(

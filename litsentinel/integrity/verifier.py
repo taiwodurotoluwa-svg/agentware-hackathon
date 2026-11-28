@@ -47,7 +47,8 @@ _POLARITY_TOKENS = frozenset(
         "effective", "uncorrelated", "correlated", "decreased", "decrease", "decreases",
         "increased", "increase", "increases", "negative", "positive", "lower", "higher",
         "less", "more", "worse", "better", "inferior", "superior", "unsafe", "safe",
-        "invalid", "valid", "false", "true", "zero",
+        "invalid", "valid", "false", "true", "zero", "incorrect", "correct",
+        "unlikely", "likely", "reduced", "improved", "impaired",
     }
 )
 _NEGATION_PREFIXES = ("non", "un", "in", "im", "ir", "dis", "de")

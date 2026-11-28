@@ -399,6 +399,22 @@ def prune_orphan_paper_markdowns(vault_root: Path, vault_db_path: Path) -> list[
     return pruned
 
 
+def prune_orphan_quarantine_files(quarantine_root: Path, vault_db_path: Path) -> list[str]:
+    """Delete any quarantine/*.json files not backed by a current row in vault.db:artifacts (Low #5)."""
+    if not quarantine_root.exists():
+        return []
+    with db_session(vault_db_path) as conn:
+        rows = conn.execute("SELECT artifact_id FROM artifacts;").fetchall()
+        valid_names = {f"{row['artifact_id']}.json" for row in rows}
+
+    pruned: list[str] = []
+    for q_file in sorted(quarantine_root.glob("*.json")):
+        if q_file.name not in valid_names:
+            q_file.unlink(missing_ok=True)
+            pruned.append(q_file.name)
+    return pruned
+
+
 def compute_vault_manifest_sha256(vault_root: Path) -> str:
     """Deterministically hash derived vault files using canonical POSIX relative paths."""
     entries: list[tuple[str, str]] = []
@@ -634,6 +650,14 @@ class ControlStore:
                 (run_id,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def count_queue_items(self, run_id: str) -> int:
+        with db_session(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM patrol_queue WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            return int(row[0]) if row else 0
 
     def reset_in_progress_to_pending(self, run_id: str) -> int:
         now = utc_now_iso()

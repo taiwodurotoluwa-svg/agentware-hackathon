@@ -9,8 +9,27 @@ import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from litsentinel.vault.db import db_session
+
+
+def sanitize_submission_url(raw_url: str | None) -> str | None:
+    """Allow ONLY http/https submission URLs without embedded credentials (Major #2 XSS guard)."""
+    if not raw_url:
+        return None
+    cleaned = str(raw_url).strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    if parsed.username or parsed.password:
+        return None
+    return cleaned
 
 KNOWN_VENUES: dict[str, str] = {
     "icml": "ICML",
@@ -595,6 +614,7 @@ def stage_and_resolve_deadline(
 ) -> dict[str, Any]:
     """Upsert or flag conflict/anomaly in vault.db:deadlines using normalized + fuzzy (>=0.72) matching."""
     norm_iso = parse_date_to_iso(deadline_iso) or deadline_iso
+    safe_url = sanitize_submission_url(submission_url)
     slug, venue, year, dtype = normalize_deadline_event(
         event_name, deadline_iso=norm_iso, deadline_type=deadline_type
     )
@@ -610,7 +630,7 @@ def stage_and_resolve_deadline(
         anomaly_status=anomaly_status,
         verbatim_quote=verbatim_quote,
         timezone_str=timezone_str,
-        submission_url=submission_url,
+        submission_url=safe_url,
     )
     if conn is not None:
         return _stage_and_resolve_deadline_on_conn(conn, **kwargs)

@@ -627,13 +627,24 @@ class OracleClient:
                 work = json.loads(body.decode("utf-8", errors="replace"))
                 is_retracted = bool(work.get("is_retracted"))
                 oa_title = str(work.get("title") or (crossref_clean_verdict.title if crossref_clean_verdict else title) or "").strip()
+                authorships = work.get("authorships") or []
+                oa_first_author = (
+                    str((authorships[0].get("author") or {}).get("display_name") or "").strip()
+                    if authorships and isinstance(authorships[0], dict)
+                    else ""
+                )
+                resolved_author = (
+                    (author or "").strip()
+                    or (crossref_clean_verdict.first_author if crossref_clean_verdict else "").strip()
+                    or oa_first_author
+                )
                 if is_retracted:
                     return _mint_trusted_verdict(
                         status="RETRACTED",
                         source="openalex",
                         doi=norm_doi,
                         title=oa_title,
-                        first_author=(author or (crossref_clean_verdict.first_author if crossref_clean_verdict else "")).strip(),
+                        first_author=resolved_author,
                         year=work.get("publication_year"),
                         retraction_reason="Flagged retracted in OpenAlex",
                         verification_confidence="partial_fallback" if crossref_failed else "verified",
@@ -646,7 +657,7 @@ class OracleClient:
                     source="openalex",
                     doi=norm_doi,
                     title=oa_title,
-                    first_author=(author or "").strip(),
+                    first_author=resolved_author,
                     year=work.get("publication_year"),
                     verification_confidence="partial_fallback" if crossref_failed else "verified",
                     fallback_used=crossref_failed,

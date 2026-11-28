@@ -108,3 +108,38 @@ class BudgetGuard:
                 f"Consecutive tool error breaker tripped ({self.consecutive_tool_errors})",
                 "consecutive_errors",
             )
+
+    def assert_post_llm_within_budget(self, budget: BudgetSnapshot) -> None:
+        """Immediate post-LLM ceiling check BEFORE executing the proposed tool (Major #3).
+
+        Uses strict `>` for `llm_calls_used` so the N-th allowed LLM call can execute its tool,
+        while any repair/failover overshoot (> max_total_llm_calls) OR token/cost/duration breach
+        trips HALTED_BUDGET immediately before launching side-effecting or network-heavy tools.
+        """
+        if budget.steps_used >= budget.steps_max:
+            raise BudgetExceededError(
+                f"Step ceiling reached ({budget.steps_used}/{budget.steps_max})", "steps"
+            )
+        if self.llm_calls_used > self.max_total_llm_calls:
+            raise BudgetExceededError(
+                f"LLM call ceiling exceeded ({self.llm_calls_used}/{self.max_total_llm_calls})",
+                "llm_calls",
+            )
+        if budget.tokens_used >= budget.tokens_max:
+            raise BudgetExceededError(
+                f"Token ceiling reached ({budget.tokens_used}/{budget.tokens_max})", "tokens"
+            )
+        if budget.cost_usd >= budget.cost_max:
+            raise BudgetExceededError(
+                f"Cost ceiling reached (${budget.cost_usd:.4f}/${budget.cost_max:.4f})", "cost"
+            )
+        if budget.elapsed_sec >= budget.elapsed_max:
+            raise BudgetExceededError(
+                f"Duration ceiling reached ({budget.elapsed_sec:.1f}s/{budget.elapsed_max}s)",
+                "elapsed",
+            )
+        if self.consecutive_tool_errors >= self.max_consecutive_tool_errors:
+            raise BudgetExceededError(
+                f"Consecutive tool error breaker tripped ({self.consecutive_tool_errors})",
+                "consecutive_errors",
+            )

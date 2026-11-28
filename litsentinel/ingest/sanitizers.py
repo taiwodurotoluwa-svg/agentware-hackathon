@@ -40,21 +40,34 @@ MAX_STRIPPED_PAYLOADS = 100
 MAX_MIME_PARTS = 50
 MAX_ATTACHMENT_DEPTH = 2
 
-# 2B: Strictly restricts 1/1.x to px|pt (NEVER flags 1em/1rem!), catches .01 opacity & 1.5px!
-HIDDEN_CSS_RE = re.compile(
+# 2B & Low #8: Strictly restricts 1/1.x to px|pt (NEVER flags 1em/1rem!), catches .01 opacity & 1.5px,
+# separates white-text color checks from dark-banner backgrounds, and never confuses background-color with color!
+HIDDEN_CSS_NON_COLOR_RE = re.compile(
     r"(?i)("
     r"display\s*:\s*none(?:\s*!important)?(?:\s*;|$)|"
     r"visibility\s*:\s*hidden(?:\s*!important)?(?:\s*;|$)|"
     r"opacity\s*:\s*(?:0(?:\.0*[0-4]\d*)?|\.(?:0*[0-4]\d*))(?:\s*!important)?(?:\s*;|$)|"
     r"font-size\s*:\s*(?:0(?:\.0+)?\s*(?:px|pt|em|rem|%)?|(?:0?\.\d+|1(?:\.\d+)?)\s*(?:px|pt))(?:\s*!important)?(?:\s*;|$)|"
-    r"color\s*:\s*(?:#(?:fff|ffffff|fefefe|fdfdfd|fcfcfc)|white|transparent|"
-    r"rgba\s*\([^)]*,\s*(?:0(?:\.0*[0-4]\d*)?|\.(?:0*[0-4]\d*))\s*\)|"
-    r"rgb\s*\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*\))|"
+    r"(?:^|;)\s*color\s*:\s*(?:transparent|"
+    r"rgba\s*\([^)]*,\s*(?:0(?:\.0*[0-4]\d*)?|\.(?:0*[0-4]\d*))\s*\))|"
     r"(?:left|top|text-indent)\s*:\s*-\d{3,}(?:px|pt|em|rem|%)|"
     r"clip\s*:\s*rect\s*\(\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*\)|"
     r"clip-path\s*:\s*inset\s*\(\s*100%"
     r")"
 )
+WHITE_TEXT_CSS_RE = re.compile(
+    r"(?i)(?:^|;)\s*color\s*:\s*(?:#(?:fff|ffffff|fefefe|fdfdfd|fcfcfc)\b|white\b|"
+    r"rgb\s*\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*\))"
+)
+BG_COLOR_DECL_RE = re.compile(r"(?i)(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)")
+_WHITE_OR_TRANSPARENT_BG_RE = re.compile(
+    r"(?i)^(?:#(?:fff|ffffff|fefefe|fdfdfd|fcfcfc)|white|transparent|none|inherit|initial|unset|"
+    r"rgb\s*\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*\)|"
+    r"rgba\s*\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*,[^)]+\)|"
+    r"rgba\s*\([^)]*,\s*0(?:\.0+)?\s*\))(?:\s*!important)?$"
+)
+# Preserve backwards-compatible symbol name
+HIDDEN_CSS_RE = HIDDEN_CSS_NON_COLOR_RE
 ZERO_WIDTH_RE = re.compile(r"(?i)(?:^|;)\s*width\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|$)")
 ZERO_HEIGHT_RE = re.compile(r"(?i)(?:^|;)\s*height\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|$)")
 OVERFLOW_HIDDEN_RE = re.compile(r"(?i)overflow(?:-[xy])?\s*:\s*hidden\b")
@@ -77,10 +90,28 @@ CTYPE_TO_EXT: dict[str, str] = {
 SUPPORTED_ATT_EXTS = frozenset({".pdf", ".html", ".htm", ".txt", ".eml", ".vtt", ".srt", ".json"})
 
 
+def _has_explicit_non_white_background(style_val: str) -> bool:
+    """Return True iff style_val explicitly sets a non-white/non-transparent background (Low #8)."""
+    matches = BG_COLOR_DECL_RE.findall(style_val)
+    if not matches:
+        return False
+    # Inspect the last background declaration in the inline style (CSS cascade order)
+    bg_val = matches[-1].strip()
+    if not bg_val:
+        return False
+    # Strip trailing !important for token check
+    bg_clean = re.sub(r"(?i)\s*!important\s*$", "", bg_val).strip()
+    if _WHITE_OR_TRANSPARENT_BG_RE.fullmatch(bg_clean):
+        return False
+    return True
+
+
 def _is_hidden_css(style_val: str) -> bool:
     if not style_val:
         return False
-    if HIDDEN_CSS_RE.search(style_val):
+    if HIDDEN_CSS_NON_COLOR_RE.search(style_val):
+        return True
+    if WHITE_TEXT_CSS_RE.search(style_val) and not _has_explicit_non_white_background(style_val):
         return True
     if OVERFLOW_HIDDEN_RE.search(style_val) and (
         ZERO_WIDTH_RE.search(style_val) or ZERO_HEIGHT_RE.search(style_val)
@@ -521,7 +552,12 @@ def parse_pdf_file(path: Path) -> dict[str, Any]:
                 bbox = fitz.Rect(raw_b)
                 loc = f"page {pno} ({int(bbox.x0)},{int(bbox.y0)})"
                 render_type = int(item.get("type", 0))
-                opacity = float(item.get("opacity", 1.0))
+                raw_opacity = (
+                    item["sopacity"]
+                    if (render_type == 1 and item.get("sopacity") is not None)
+                    else item.get("opacity", 1.0)
+                )
+                opacity = float(1.0 if raw_opacity is None else raw_opacity)
                 size = float(item.get("size", 10.0))
                 seqno = int(item.get("seqno", 0))
 
@@ -627,9 +663,14 @@ def parse_pdf_file(path: Path) -> dict[str, Any]:
                         return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload exceeded cap")
                     continue
 
-                # 6) Low-contrast text against earlier shapes covering >=75% of bbox (2E!)
-                fg_lum = _tuple_rgb_to_luminance(item.get("color", (0.0, 0.0, 0.0)))
+                # 6) Low-contrast text against earlier shapes covering >=75% of bbox (2E & Major #5A: 1 Tr scolor!)
                 bg_lum = _bg_luminance_before(bbox, seqno, drawings)
+                if render_type == 1:
+                    raw_fg_color = item.get("scolor") if item.get("scolor") is not None else item.get("color")
+                    fg_lum = bg_lum if raw_fg_color is None else _tuple_rgb_to_luminance(raw_fg_color)
+                else:
+                    raw_fg_color = item.get("color")
+                    fg_lum = bg_lum if raw_fg_color is None else _tuple_rgb_to_luminance(raw_fg_color)
                 if abs(fg_lum - bg_lum) < 15.0:
                     clean_h, u_flags, u_hid = strip_invisible_unicode(raw_txt.strip(), location=loc)
                     for u in u_flags:

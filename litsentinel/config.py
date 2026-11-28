@@ -40,13 +40,100 @@ class WatchlistConfig:
 
     @property
     def arxiv_queries(self) -> list[str]:
+        """Support BOTH nested `feeds.arxiv.{enabled, categories, queries}` (shipped watchlist.yaml)
+        and legacy flat `feeds.arxiv_queries` list (Blocker #2A)."""
+        queries: list[str] = []
+        nested = self.feeds.get("arxiv")
+        if isinstance(nested, dict):
+            if nested.get("enabled", True):
+                raw_cats = nested.get("categories")
+                if isinstance(raw_cats, list):
+                    for cat in raw_cats:
+                        c = str(cat).strip()
+                        if c:
+                            queries.append(c if ":" in c else f"cat:{c}")
+                raw_nested_q = nested.get("queries")
+                if isinstance(raw_nested_q, list):
+                    for q in raw_nested_q:
+                        qs = str(q).strip()
+                        if qs and qs not in queries:
+                            queries.append(qs)
         raw = self.feeds.get("arxiv_queries")
-        return [str(q) for q in raw] if isinstance(raw, list) else []
+        if isinstance(raw, list):
+            for q in raw:
+                qs = str(q).strip()
+                if qs and qs not in queries:
+                    queries.append(qs)
+        return queries
+
+    @property
+    def arxiv_max_results(self) -> int:
+        nested = self.feeds.get("arxiv")
+        if isinstance(nested, dict):
+            raw = nested.get("max_results")
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    val = int(raw)
+                    if val > 0:
+                        return min(val, 20)
+                except (TypeError, ValueError):
+                    pass
+        return 5
 
     @property
     def rss_feeds(self) -> list[str]:
-        raw = self.feeds.get("rss_feeds") or self.feeds.get("rss")
-        return [str(u) for u in raw] if isinstance(raw, list) else []
+        """Support BOTH nested `feeds.rss.{enabled, urls}` (shipped watchlist.yaml)
+        and legacy flat `feeds.rss_feeds` / list `feeds.rss` (Blocker #2A)."""
+        urls: list[str] = []
+        nested = self.feeds.get("rss")
+        if isinstance(nested, dict):
+            if nested.get("enabled", False):
+                raw_urls = nested.get("urls")
+                if isinstance(raw_urls, list):
+                    for u in raw_urls:
+                        us = str(u).strip()
+                        if us and us not in urls:
+                            urls.append(us)
+        elif isinstance(nested, list):
+            for u in nested:
+                us = str(u).strip()
+                if us and us not in urls:
+                    urls.append(us)
+        raw = self.feeds.get("rss_feeds")
+        if isinstance(raw, list):
+            for u in raw:
+                us = str(u).strip()
+                if us and us not in urls:
+                    urls.append(us)
+        return urls
+
+
+def _load_dotenv(env_path: Path) -> None:
+    """Zero-dependency .env loader using os.environ.setdefault (never overrides explicit env vars, Major #1)."""
+    if not env_path.is_file():
+        return
+    try:
+        text = env_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if not key or not key.replace("_", "").isalnum():
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        os.environ.setdefault(key, val)
 
 
 @dataclass
@@ -137,6 +224,7 @@ class Settings:
         live_server_mode: bool = False,
     ) -> "Settings":
         root = (project_root or Path.cwd()).resolve()
+        _load_dotenv(root / ".env")
         env_live = os.getenv("LITSENTINEL_LIVE_SERVER", "").strip().lower() in {"1", "true", "yes"}
         return cls(
             project_root=root,

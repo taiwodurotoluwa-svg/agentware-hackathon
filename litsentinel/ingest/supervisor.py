@@ -265,7 +265,7 @@ class ParserSupervisor:
                 except (BrokenPipeError, OSError, ValueError):
                     pass
             self._cleanup_locked(close_conn=not self._in_flight)
-        self._executor.shutdown(wait=False)
+        self._executor.shutdown(wait=True)
 
     def _run_request_sync(self, req: dict[str, Any], timeout_sec: float, expected_gen: int) -> dict[str, Any]:
         modality = str(req.get("modality") or "unknown")
