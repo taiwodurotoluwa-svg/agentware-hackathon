@@ -31,6 +31,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from litsentinel.security.audit import verify_audit_log
+from litsentinel.vault.db import VaultStore, check_sqlite_integrity
 
 REQUIRED_FILES = (
     "README.md",
@@ -61,8 +62,11 @@ FORBIDDEN_TRACKED_PATTERNS = (
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Google API Key", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
     ("Groq API Key", re.compile(r"gsk_[0-9A-Za-z_]{20,}")),
+    ("Anthropic Key", re.compile(r"sk-ant-[0-9A-Za-z_-]{20,}")),
     ("OpenAI Key", re.compile(r"sk-(?:proj-)?[0-9A-Za-z_-]{20,}")),
-    ("GitHub Token", re.compile(r"gh[pousr]_[0-9A-Za-z]{30,}")),
+    ("GitHub Classic Token", re.compile(r"gh[pousr]_[0-9A-Za-z]{30,}")),
+    ("GitHub Fine-Grained PAT", re.compile(r"github_pat_[0-9A-Za-z_]{22,}")),
+    ("HuggingFace Token", re.compile(r"hf_[0-9A-Za-z]{24,}")),
     ("AWS Access Key", re.compile(r"AKIA[0-9A-Z]{16}")),
     ("Private Key Block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
 )
@@ -205,13 +209,22 @@ def _check_dual_fresh_repro() -> tuple[list[str], float]:
             if proc.returncode != 0:
                 errs.append(f"Dual --fresh run #{run_idx} failed (exit={proc.returncode}): {proc.stderr[:300]}")
                 break
-            logs = sorted((tmp_dir / "audit").glob("run_*.jsonl"))
-            if not logs:
-                errs.append(f"Dual --fresh run #{run_idx} produced no audit JSONL")
+            logs = sorted((tmp_dir / "audit").glob("run_*.jsonl"), key=lambda p: p.stat().st_mtime)
+            if len(logs) != 1:
+                errs.append(f"Dual --fresh run #{run_idx} expected exactly 1 active audit log, found {len(logs)}")
                 break
             vres = verify_audit_log(logs[-1])
             if not vres.valid or vres.checked_entries < 10:
                 errs.append(f"Dual --fresh run #{run_idx} audit chain invalid: {vres}")
+                break
+            control_db = tmp_dir / "vault" / "control.db"
+            vault_db = tmp_dir / "vault" / "vault.db"
+            if not check_sqlite_integrity(control_db) or not check_sqlite_integrity(vault_db):
+                errs.append(f"Dual --fresh run #{run_idx} failed PRAGMA integrity_check")
+                break
+            counts = VaultStore(vault_db).counts()
+            if counts.get("papers") != 2 or counts.get("quarantined") != 3:
+                errs.append(f"Dual --fresh run #{run_idx} unexpected sandbox counts: {counts}")
                 break
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

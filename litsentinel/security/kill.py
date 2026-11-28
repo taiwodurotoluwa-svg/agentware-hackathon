@@ -258,20 +258,23 @@ class KillCoordinator:
 
             def _make_handler(previous: Any, expected_sig: int) -> Any:
                 def _handle(signum: int, frame: Any) -> None:
-                    # ONLY latch .KILL_SWITCH and cancel when a patrol is actually RUNNING (H1!)
+                    # ONLY latch .KILL_SWITCH and cancel when a patrol is actually RUNNING (H1 & Major #7!)
                     active = self._active_task
                     if active is not None and not active.done():
                         self._latched = True
+                        self._kill_mode = "halt_keep_checkpoints"
                         self._kill_surface = "signal"
                         self._kill_reason = f"os_signal_{signum}"
                         try:
                             self.settings.kill_switch_file.parent.mkdir(parents=True, exist_ok=True)
                             self.settings.kill_switch_file.write_text(
-                                f"signal:{signum}:{utc_now_iso()}\n", encoding="utf-8"
+                                f"signal:halt_keep_checkpoints:os_signal_{signum}:{utc_now_iso()}\n",
+                                encoding="utf-8",
                             )
                         except OSError:
                             pass
                         if self._loop is not None and not self._loop.is_closed():
+                            self._loop.call_soon_threadsafe(self._terminate_worker_safe)
                             self._loop.call_soon_threadsafe(active.cancel)
 
                     # Always chain cleanly to previous (e.g. Uvicorn) handler so Ctrl+C / SIGTERM exits!
@@ -393,8 +396,19 @@ class KillCoordinator:
         reason: str = "kill_switch_sentinel_file",
         mode: KillMode = "halt_keep_checkpoints",
     ) -> KillTombstoneResponse | None:
-        """Seal Tombstone, audit entry, queue reset, and SSE terminal when killed via file/signal (C2)."""
+        """Seal Tombstone, audit entry, queue reset, and SSE terminal when killed via file/signal (C2).
+
+        Avoids 350ms priority-inversion deadlock with trigger_kill(): if trigger_kill() already owns
+        _kill_lock and set _kill_in_progress, bail out immediately so trigger_kill()'s wait_for(task)
+        completes in ~1ms instead of timing out! (Blocker #1)
+        """
+        while self._kill_lock.locked():
+            if self._kill_in_progress:
+                return None
+            await asyncio.sleep(0.005)
         async with self._kill_lock:
+            if self._kill_in_progress:
+                return None
             run_row = self.control_store.get_run(run_id)
             if run_row and run_row["status"] in {"KILLED", "COMPLETED", "FAILED", "HALTED_BUDGET"}:
                 return None
@@ -445,6 +459,7 @@ class KillCoordinator:
         pre_manifest: str | None = None
         post_manifest: str | None = None
         bit_for_bit: bool | None = None
+        snapshot_restored: bool = False
         pruned_orphans: list[str] = []
         pruned_quarantine: list[str] = []
         target_budget = self._active_budget
@@ -482,6 +497,7 @@ class KillCoordinator:
                     )
                     if snap_path.exists():
                         restore_vault_db(snap_path, self.settings.vault_db_path)
+                        snapshot_restored = True
                     if self.regenerate_fn is not None:
                         self.regenerate_fn()
                     pruned_orphans = prune_orphan_paper_markdowns(
@@ -502,8 +518,11 @@ class KillCoordinator:
                 tmp_file.unlink(missing_ok=True)
 
             post_manifest = compute_vault_manifest_sha256(self.settings.vault_root)
-            if target_run_id and mode == "halt_and_rollback_run" and pre_manifest is not None:
-                bit_for_bit = post_manifest == pre_manifest
+            if target_run_id and mode == "halt_and_rollback_run":
+                # Blocker #2: NEVER report bit_for_bit_restored=True if pre-run snapshot was missing!
+                bit_for_bit = bool(
+                    snapshot_restored and pre_manifest is not None and post_manifest == pre_manifest
+                )
 
             sqlite_ok = (
                 check_sqlite_integrity(self.settings.control_db_path)
@@ -555,6 +574,11 @@ class KillCoordinator:
                 audit_chain_valid = verify_res.valid
                 audit_entries = verify_res.checked_entries
 
+            rollback_ok = (
+                sqlite_ok
+                and vault_files_clean
+                and (bool(bit_for_bit) if mode == "halt_and_rollback_run" else True)
+            )
             self.control_store.update_run(
                 target_run_id,
                 status="KILLED",
@@ -569,7 +593,7 @@ class KillCoordinator:
                 kill_surface=surface,
                 kill_mode=mode,
                 kill_latency_ms=latency_ms,
-                rollback_verified=1 if (sqlite_ok and vault_files_clean and (bit_for_bit is not False)) else 0,
+                rollback_verified=1 if rollback_ok else 0,
                 post_manifest_sha256=post_manifest,
                 budget_snapshot=target_budget.model_dump(),
                 last_checkpoint_seq=max(0, audit_entries - 1),

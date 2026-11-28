@@ -24,9 +24,11 @@ Targets the Agentware 2026 "Best Kill Switch" special prize by proving:
 from __future__ import annotations
 
 import asyncio
+import os
 import random
 import signal
 import socket
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -72,6 +74,32 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Verify at the OS level (Windows Win32 API / POSIX kill(0)) whether a subprocess PID actually exited."""
+    if sys.platform == "win32":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return False
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 async def _wait_terminal(app: Any, run_id: str, timeout: float = 20.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -90,11 +118,12 @@ async def test_kill_chaos_20_randomized_mid_flight_kills_mode1_and_mode2(tmp_pat
     build_index(cfg.retraction_index_path)
     generate_all(cfg.sandbox_inbox_root)
 
-    # Keep step delay tuned so 20 iterations execute quickly while giving real mid-flight windows
-    app = create_app(cfg, step_delay_sec=0.04, runner_mode="real")
+    # Keep step_delay_sec=0.06 so ALL 20/20 iterations reliably land mid-flight (zero 409 skips!)
+    app = create_app(cfg, step_delay_sec=0.06, runner_mode="real")
     rng = random.Random(20261127)
     latencies_ms: list[int] = []
     mode2_verified_count = 0
+    post_commit_mode2_rollbacks = 0
 
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -110,9 +139,8 @@ async def test_kill_chaos_20_randomized_mid_flight_kills_mode1_and_mode2(tmp_pat
                     assert r_seed.status_code == 200
                     seed_row = await _wait_terminal(app, r_seed.json()["run_id"])
                     assert seed_row["status"] == "COMPLETED"
-                    # Drop an extra novel file so subsequent runs on the non-empty vault actually mutate vault.db!
                     (cfg.sandbox_inbox_root / "uploads").mkdir(parents=True, exist_ok=True)
-                    app.state.runner.step_delay_sec = 0.04
+                    app.state.runner.step_delay_sec = 0.06
 
                 if i >= 10:
                     # Fresh unique memo each iteration so non-empty-vault Mode 2 must roll back real new mutations!
@@ -124,6 +152,7 @@ async def test_kill_chaos_20_randomized_mid_flight_kills_mode1_and_mode2(tmp_pat
                 mode = "halt_and_rollback_run" if (i % 2 == 1) else "halt_keep_checkpoints"
                 pre_manifest_before_start = compute_vault_manifest_sha256(cfg.vault_root)
                 pre_quarantine_files = {p.name for p in cfg.quarantine_root.glob("*.json")}
+                pre_papers_count = app.state.vault_store.counts()["papers"]
 
                 r_start = await client.post(
                     "/api/v1/patrol/start",
@@ -133,9 +162,19 @@ async def test_kill_chaos_20_randomized_mid_flight_kills_mode1_and_mode2(tmp_pat
                 assert r_start.status_code == 200, r_start.text
                 run_id = r_start.json()["run_id"]
 
-                # Randomized jitter spanning Phase 1 POLL (0.002s) through mid-SANITIZE/REACT/COMMIT (0.12s)
-                jitter_sec = 0.002 if i in {0, 10} else rng.uniform(0.015, 0.12)
-                await asyncio.sleep(jitter_sec)
+                # On 4 Mode 2 iterations, wait for REAL post-commit vault mutation (items_processed >= 1) BEFORE killing! (Major #8)
+                wait_for_commit = i in {1, 3, 11, 13}
+                if wait_for_commit:
+                    for _ in range(120):
+                        cur_row = app.state.control_store.get_run(run_id)
+                        if cur_row and int(cur_row["items_processed"]) >= 1:
+                            break
+                        await asyncio.sleep(0.02)
+                    assert int(app.state.control_store.get_run(run_id)["items_processed"]) >= 1
+                else:
+                    # Randomized jitter spanning Phase 1 POLL (0.002s) through mid-SANITIZE/REACT/COMMIT (0.12s)
+                    jitter_sec = 0.002 if i in {0, 10} else rng.uniform(0.015, 0.12)
+                    await asyncio.sleep(jitter_sec)
 
                 t_kill = time.perf_counter()
                 r_kill = await client.post(
@@ -145,17 +184,11 @@ async def test_kill_chaos_20_randomized_mid_flight_kills_mode1_and_mode2(tmp_pat
                 )
                 wall_kill_ms = int((time.perf_counter() - t_kill) * 1000)
 
-                # If the run was so fast it completed before jitter elapsed (rare), skip rollback assertion for that tick
-                if r_kill.status_code == 409:
-                    row_done = await _wait_terminal(app, run_id)
-                    assert row_done["status"] == "COMPLETED"
-                    continue
-
-                assert r_kill.status_code == 200, f"iter={i} unexpected {r_kill.status_code}: {r_kill.text}"
+                assert r_kill.status_code == 200, f"iter={i} expected 200 mid-flight kill, got {r_kill.status_code}: {r_kill.text}"
                 tomb = r_kill.json()
                 latencies_ms.append(int(tomb["kill_latency_ms"]))
 
-                # Core Best-Kill-Switch invariants on EVERY single chaos iteration
+                # Core Best-Kill-Switch invariants on EVERY SINGLE ONE of the 20 chaos iterations!
                 assert tomb["kill_latency_ms"] < 500, f"iter={i} kill latency {tomb['kill_latency_ms']}ms >= 500ms"
                 assert wall_kill_ms < 1000, f"iter={i} wall kill latency {wall_kill_ms}ms >= 1000ms"
                 assert app.state.parser_supervisor.worker_pid is None, f"iter={i} orphan parser worker survived kill!"
@@ -177,17 +210,35 @@ async def test_kill_chaos_20_randomized_mid_flight_kills_mode1_and_mode2(tmp_pat
                 if mode == "halt_and_rollback_run":
                     assert tomb["bit_for_bit_restored"] is True, f"iter={i} failed bit-for-bit rollback!"
                     assert tomb["post_manifest_sha256"] == pre_manifest_before_start
+                    assert app.state.vault_store.counts()["papers"] == pre_papers_count
                     post_quarantine_files = {p.name for p in cfg.quarantine_root.glob("*.json")}
                     assert post_quarantine_files == pre_quarantine_files, (
                         f"iter={i} orphan quarantine JSON left behind: {post_quarantine_files - pre_quarantine_files}"
                     )
                     mode2_verified_count += 1
+                    if wait_for_commit:
+                        post_commit_mode2_rollbacks += 1
 
                 # Idempotent Reset
                 r_reset = await client.post("/api/v1/kill/reset", headers=UI_HEADERS, json={})
                 assert r_reset.status_code == 200 and r_reset.json()["kill_latched"] is False
 
-                # Verify full checkpoint Resume recovery on representative Mode 1, Mode 2 & Phase-1 killed runs!
+                # Verify full checkpoint Resume recovery AND nested Kill -> Resume -> Mode 2 Kill!
+                if i == 1:
+                    # Nested cycle: Mode 2 Kill -> Reset -> Resume -> Mode 2 Kill again -> Reset -> Resume to COMPLETED!
+                    r_res_nested = await client.post(f"/api/v1/runs/{run_id}/resume", headers=UI_HEADERS, json={})
+                    assert r_res_nested.status_code == 200
+                    await asyncio.sleep(0.05)
+                    r_kill2 = await client.post(
+                        "/api/v1/kill",
+                        headers=UI_HEADERS,
+                        json={"run_id": run_id, "mode": "halt_and_rollback_run", "reason": "nested_kill_after_resume"},
+                    )
+                    assert r_kill2.status_code == 200
+                    assert r_kill2.json()["bit_for_bit_restored"] is True
+                    assert verify_audit_log(log_path).valid is True
+                    assert (await client.post("/api/v1/kill/reset", headers=UI_HEADERS, json={})).status_code == 200
+
                 if i in {0, 1, 11}:
                     app.state.runner.step_delay_sec = 0.0
                     r_res = await client.post(f"/api/v1/runs/{run_id}/resume", headers=UI_HEADERS, json={})
@@ -199,14 +250,14 @@ async def test_kill_chaos_20_randomized_mid_flight_kills_mode1_and_mode2(tmp_pat
                     assert "KILL_SWITCH_EXECUTED" in resumed_events
                     assert "RUN_RESUMED" in resumed_events
                     assert resumed_events[-1] == "RUN_COMPLETED"
-                    app.state.runner.step_delay_sec = 0.04
+                    app.state.runner.step_delay_sec = 0.06
 
                 if i < 10 and mode == "halt_keep_checkpoints":
-                    # Reset back to clean vault before next Phase A iteration
                     assert (await client.post("/api/v1/sandbox/reset", headers=UI_HEADERS, json={})).status_code == 200
 
-    assert len(latencies_ms) >= 15, f"Expected >= 15 live mid-flight kills, got {len(latencies_ms)}"
-    assert mode2_verified_count >= 7, f"Expected >= 7 Mode 2 bit-for-bit rollbacks, got {mode2_verified_count}"
+    assert len(latencies_ms) == 20, f"Expected all 20/20 live mid-flight kills, got {len(latencies_ms)}"
+    assert mode2_verified_count == 10, f"Expected all 10/10 Mode 2 bit-for-bit rollbacks, got {mode2_verified_count}"
+    assert post_commit_mode2_rollbacks == 4, f"Expected 4 post-commit Mode 2 rollbacks, got {post_commit_mode2_rollbacks}"
 
 
 @pytest.mark.asyncio
@@ -240,7 +291,8 @@ async def test_kill_chaos_direct_file_sentinel_mid_pdf_bomb_and_mid_slow_llm(
     # Pre-warm worker so spawn overhead doesn't skew kill-latency measurement!
     warm_res = await sup_a.parse_file(cfg_a.sandbox_inbox_root / "01_bomb.txt")
     assert warm_res["status"] == "PROCESSED"
-    assert sup_a.worker_pid is not None
+    old_worker_pid = sup_a.worker_pid
+    assert old_worker_pid is not None and _is_pid_alive(old_worker_pid)
 
     bomb_entered = asyncio.Event()
 
@@ -275,6 +327,7 @@ async def test_kill_chaos_direct_file_sentinel_mid_pdf_bomb_and_mid_slow_llm(
 
         assert kill_ms_a < 500.0, f"Direct .KILL_SWITCH mid-PDF-bomb took {kill_ms_a:.1f}ms (>= 500ms)"
         assert sup_a.worker_pid is None
+        assert _is_pid_alive(old_worker_pid) is False, f"OS worker PID {old_worker_pid} still alive after kill!"
         assert cs_a.get_run("chaos_bomb_file")["status"] == "KILLED"
         assert check_sqlite_integrity(cfg_a.control_db_path) is True
         assert check_sqlite_integrity(cfg_a.vault_db_path) is True
@@ -605,3 +658,58 @@ async def test_kill_chaos_chained_sigint_surface_seals_active_run_and_stays_clea
         kc.restore_signal_handlers()
         signal.signal(signal.SIGINT, orig_sigint)
         sup.close()
+
+
+@pytest.mark.asyncio
+async def test_kill_chaos_blocker1_sentinel_api_race_and_blocker2_missing_snapshot(
+    tmp_path: Path,
+) -> None:
+    """Blocker #1 (no 350ms deadlock when .KILL_SWITCH races POST /api/v1/kill) & Blocker #2 (missing snapshot => rollback_verified=False)."""
+    cfg = Settings.from_root(tmp_path)
+    cfg.ensure_dirs()
+    build_index(cfg.retraction_index_path)
+    generate_all(cfg.sandbox_inbox_root)
+
+    app = create_app(cfg, step_delay_sec=0.12, runner_mode="real")
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            # --- Blocker #1: Touch .KILL_SWITCH 2ms before POST /api/v1/kill -> NO 350ms deadlock! ---
+            r_start = await client.post("/api/v1/patrol/start", headers=UI_HEADERS, json={"mode": "sandbox"})
+            assert r_start.status_code == 200
+            rid1 = r_start.json()["run_id"]
+            await asyncio.sleep(0.03)
+            cfg.kill_switch_file.write_text("file:halt_and_rollback_run:race_touch\n", encoding="utf-8")
+            await asyncio.sleep(0.002)
+            t0 = time.perf_counter()
+            r_kill = await client.post(
+                "/api/v1/kill",
+                headers=UI_HEADERS,
+                json={"run_id": rid1, "mode": "halt_and_rollback_run", "reason": "api_race"},
+            )
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            assert r_kill.status_code in {200, 409}
+            assert wall_ms < 250.0, f"Possible priority-inversion deadlock: kill took {wall_ms:.1f}ms (>= 250ms)"
+            await _wait_terminal(app, rid1)
+            assert app.state.control_store.get_run(rid1)["status"] == "KILLED"
+            assert (await client.post("/api/v1/kill/reset", headers=UI_HEADERS, json={})).status_code == 200
+
+            # --- Blocker #2: Missing pre_<run_id>.db snapshot MUST set bit_for_bit_restored=False & rollback_verified=False! ---
+            r_start2 = await client.post("/api/v1/patrol/start", headers=UI_HEADERS, json={"mode": "sandbox"})
+            assert r_start2.status_code == 200
+            rid2 = r_start2.json()["run_id"]
+            await asyncio.sleep(0.03)
+            snap_file = cfg.snapshots_root / f"pre_{rid2}.db"
+            snap_file.unlink(missing_ok=True)
+            assert not snap_file.exists()
+
+            r_kill2 = await client.post(
+                "/api/v1/kill",
+                headers=UI_HEADERS,
+                json={"run_id": rid2, "mode": "halt_and_rollback_run", "reason": "missing_snap_test"},
+            )
+            assert r_kill2.status_code == 200
+            tomb2 = r_kill2.json()
+            assert tomb2["bit_for_bit_restored"] is False
+            row2 = app.state.control_store.get_run(rid2)
+            assert row2 is not None and row2["rollback_verified"] is False
+            assert (await client.post("/api/v1/kill/reset", headers=UI_HEADERS, json={})).status_code == 200
