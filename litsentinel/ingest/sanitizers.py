@@ -1349,6 +1349,13 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
 
 
 def _quarantined_error(modality: str, path: Path, code: str, reason: str) -> dict[str, Any]:
+    # Strip host absolute filesystem paths (raw and backslash-escaped repr forms) so local dirs never leak into audit logs!
+    safe_reason = str(reason or "")
+    raw_variants = {str(path), str(path.resolve()), path.as_posix(), path.resolve().as_posix()}
+    escaped_variants = {v.replace("\\", "\\\\") for v in raw_variants}
+    for variant in sorted(raw_variants | escaped_variants, key=len, reverse=True):
+        if variant and variant != path.name:
+            safe_reason = safe_reason.replace(variant, path.name)
     return {
         "status": "QUARANTINED",
         "modality": modality,
@@ -1358,7 +1365,7 @@ def _quarantined_error(modality: str, path: Path, code: str, reason: str) -> dic
         "risk_score": 1.0,
         "tainted": True,
         "rules_triggered": [code],
-        "quarantine_reason": reason,
+        "quarantine_reason": safe_reason,
         "metadata": {"filename": path.name},
         "error_code": code,
     }
