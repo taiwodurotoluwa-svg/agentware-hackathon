@@ -164,9 +164,17 @@ class KillCoordinator:
             self._latched = True
             self._kill_surface = "file"
             self._kill_reason = "kill_switch_sentinel_file"
+            file_mode: KillMode = "halt_keep_checkpoints"
+            try:
+                sentinel_txt = self.settings.kill_switch_file.read_text(encoding="utf-8", errors="replace")[:200]
+                if "halt_and_rollback_run" in sentinel_txt:
+                    file_mode = "halt_and_rollback_run"
+            except OSError:
+                pass
+            self._kill_mode = file_mode
             raise KillSwitchTripped(
                 reason=self._kill_reason,
-                mode="halt_keep_checkpoints",
+                mode=file_mode,
                 surface="file",
             )
 

@@ -168,9 +168,28 @@ def load_watchlist(path: Path) -> WatchlistConfig:
 
     merged_budgets = dict(DEFAULT_BUDGETS)
     if isinstance(data.get("budgets"), dict):
-        merged_budgets.update(data["budgets"])
+        for k, v in data["budgets"].items():
+            if v is None or isinstance(v, bool):
+                continue
+            default_v = DEFAULT_BUDGETS.get(k)
+            try:
+                if isinstance(default_v, float):
+                    num = float(v)
+                    if num > 0:
+                        merged_budgets[k] = num
+                elif isinstance(default_v, int):
+                    num_i = int(v)
+                    if num_i > 0:
+                        merged_budgets[k] = num_i
+                else:
+                    merged_budgets[k] = v
+            except (TypeError, ValueError):
+                continue
 
-    domains = list(data.get("allowed_domains") or DEFAULT_ALLOWED_DOMAINS)
+    if "allowed_domains" in data and isinstance(data["allowed_domains"], list):
+        domains = [str(d).strip() for d in data["allowed_domains"] if str(d).strip()]
+    else:
+        domains = list(DEFAULT_ALLOWED_DOMAINS)
     topics = list(data.get("topics") or ["autonomous AI agents"])
     feeds = dict(data.get("feeds") or {})
     name = str(data.get("watchlist_name") or "LitSentinel Watchlist")

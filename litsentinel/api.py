@@ -394,12 +394,14 @@ def create_app(
             )
             app.state.background_tasks.add(task)
             task.add_done_callback(app.state.background_tasks.discard)
-            # Wait on BOTH ready_fut and task so run_lock can NEVER deadlock if task exits early (1E!)
+            # Wait on BOTH ready_fut and task so run_lock can NEVER deadlock if task exits early (1E & Pass-2 #10!)
             await asyncio.wait({ready_fut, task}, return_when=asyncio.FIRST_COMPLETED)
             if ready_fut.done():
                 ready_fut.result()
             elif task.done() and not task.cancelled() and task.exception() is not None:
                 raise task.exception()  # type: ignore[misc]
+            else:
+                raise HTTPException(status_code=503, detail="Patrol failed to initialize cleanly")
             return PatrolStartResponse(run_id=run_id, status="RUNNING")
 
     @app.post("/api/v1/kill", response_model=KillTombstoneResponse)
@@ -424,8 +426,15 @@ def create_app(
     async def kill_reset(
         _client: str = Depends(require_json_csrf),
     ) -> KillResetResponse:
-        latched = kill_coordinator.reset()
-        return KillResetResponse(kill_latched=latched)
+        # Serialize kill/reset under run_lock and block mid-kill/active-run resets (Pass-2 #10!)
+        async with app.state.run_lock:
+            if kill_coordinator.is_killing or kill_coordinator.active_run_id is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot reset Kill Switch while a patrol or kill sequence is active",
+                )
+            latched = kill_coordinator.reset()
+            return KillResetResponse(kill_latched=latched)
 
     @app.post("/api/v1/runs/{run_id}/resume", response_model=ResumeResponse)
     async def resume_run(
@@ -481,6 +490,8 @@ def create_app(
                 ready_fut.result()
             elif task.done() and not task.cancelled() and task.exception() is not None:
                 raise task.exception()  # type: ignore[misc]
+            else:
+                raise HTTPException(status_code=503, detail="Patrol resume failed to initialize cleanly")
             return ResumeResponse(run_id=run_id, status="RUNNING", remaining_items=len(pending))
 
     @app.get("/api/v1/runs", response_model=RunsListResponse)
@@ -688,7 +699,10 @@ def create_app(
                     exec_status = "EXECUTED"
                     exec_path_rel = archived_rel
                 else:
-                    exec_status = "EXECUTED"
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Unsupported approval tool_name: {tool_name!r}",
+                    )
 
             # Append via shared AuditRegistry singleton so concurrent runs/approvals NEVER fork chain (C3!)
             audit_seq: int | None = None

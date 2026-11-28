@@ -68,23 +68,34 @@ class LLMResponse:
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
+    """Parse raw JSON object FIRST so quoted ```json ...``` fences inside 'thought' never hijack parsing (Audit #1)."""
     text = (raw or "").strip()
     if not text:
         return None
-    fenced = _JSON_FENCE_RE.search(text)
-    if fenced:
-        text = fenced.group(1)
+    # 1. Try direct json.loads on the full stripped payload first!
     try:
         obj = json.loads(text)
-        return obj if isinstance(obj, dict) else None
+        if isinstance(obj, dict):
+            return obj
     except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start >= 0 and end > start:
-            try:
-                obj = json.loads(text[start : end + 1])
-                return obj if isinstance(obj, dict) else None
-            except json.JSONDecodeError:
-                return None
+        pass
+    # 2. Fallback to fenced markdown JSON block only when direct json.loads fails
+    fenced = _JSON_FENCE_RE.search(text)
+    if fenced:
+        try:
+            obj = json.loads(fenced.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    # 3. Last-resort outermost brace slice
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            obj = json.loads(text[start : end + 1])
+            return obj if isinstance(obj, dict) else None
+        except json.JSONDecodeError:
+            return None
     return None
 
 
@@ -166,9 +177,16 @@ class UnifiedLLMClient:
                         f"HTTP {resp.status_code}", request=resp.request, response=resp
                     )
                 data = resp.json()
-                choice = (data.get("choices") or [{}])[0]
-                content = str((choice.get("message") or {}).get("content") or "")
-                usage = data.get("usage") or {}
+                if not isinstance(data, dict):
+                    raise ValueError("LLM JSON payload must be an object")
+                choices = data.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise ValueError("LLM response missing valid choices[0] object")
+                msg_obj = choices[0].get("message")
+                if not isinstance(msg_obj, dict):
+                    raise ValueError("LLM response missing valid message object")
+                content = str(msg_obj.get("content") or "")
+                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
                 pt = int(usage.get("prompt_tokens") or 0)
                 ct = int(usage.get("completion_tokens") or 0)
                 return content, pt, ct, max(1, int((time.perf_counter() - t0) * 1000)), calls_made
@@ -178,6 +196,9 @@ class UnifiedLLMClient:
                     await asyncio.sleep((0.25 * (2**attempt)) + random.uniform(0.0, 0.1))
                     continue
                 break
+            except (ValueError, TypeError, AttributeError, KeyError) as exc:
+                # Preserve exact http_calls count on malformed/non-JSON provider payloads! (Audit #13)
+                raise LLMUnavailableError(f"Malformed LLM response: {exc}", http_calls=calls_made) from exc
         raise LLMUnavailableError(f"LLM request failed: {last_err}", http_calls=calls_made)
 
     async def complete_json(
@@ -208,7 +229,7 @@ class UnifiedLLMClient:
                 total_http_calls += calls
                 total_pt += pt
                 total_ct += ct
-                total_cost = round(total_cost + estimate_cost_usd(model, pt, ct), 6)
+                total_cost = round(total_cost + estimate_cost_usd(model, pt, ct, provider=provider), 6)
 
                 parsed = _extract_json_object(content)
                 repair_used = False
@@ -231,7 +252,7 @@ class UnifiedLLMClient:
                     total_http_calls += r_calls
                     total_pt += r_pt
                     total_ct += r_ct
-                    total_cost = round(total_cost + estimate_cost_usd(model, r_pt, r_ct), 6)
+                    total_cost = round(total_cost + estimate_cost_usd(model, r_pt, r_ct, provider=provider), 6)
                     lat_ms += r_lat
                     parsed = _extract_json_object(r_content)
                     content = r_content

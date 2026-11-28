@@ -473,10 +473,13 @@ def reset_sandbox_storage(
         cfg.snapshots_root,
         cfg.quarantine_root,
         cfg.live_feed_cache_root,
+        cfg.sandbox_inbox_root / "uploads",
     ):
         if folder.exists():
             for child in folder.iterdir():
-                if child.is_file():
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                elif child.is_file():
                     child.unlink(missing_ok=True)
     for single in ("references.bib", "deadlines.ics", "deadlines.md"):
         (cfg.vault_root / single).unlink(missing_ok=True)

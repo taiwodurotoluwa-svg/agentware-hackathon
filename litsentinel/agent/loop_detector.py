@@ -42,12 +42,12 @@ class SlidingWindowLoopDetector:
         return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
 
     def record_and_check(self, tool_name: str, args: dict[str, Any]) -> bool:
-        """Record `(tool_name, args_hash)`; return True on repeat > max_repeats OR A->B->A->B oscillation."""
+        """Record `(tool_name, args_hash)` FIRST so eviction reflects true `window_size`;
+        return True when count > max_repeats OR A->B->A->B oscillation occurs (Audit #6)."""
         sig = (tool_name, self._args_hash(args))
-        prior_hits = sum(1 for item in self._window if item == sig)
         self._window.append(sig)
-        # 1. Exact repeat ceiling: max_repeats=2 permits 2 occurrences in window, trips on the 3rd
-        if prior_hits >= self.max_repeats:
+        # 1. Exact repeat ceiling over the true sliding window: max_repeats=2 allows 2 occurrences, trips on 3rd
+        if sum(1 for item in self._window if item == sig) > self.max_repeats:
             return True
         # 2. 2-step oscillation check: A -> B -> A -> B triggers immediately on the 4th step
         if (

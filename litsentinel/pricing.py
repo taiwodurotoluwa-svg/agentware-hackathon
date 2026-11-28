@@ -23,10 +23,29 @@ MODEL_RATES_USD: dict[str, ModelRate] = {
     "deterministic-offline": ModelRate(input_per_1m_usd=0.0, output_per_1m_usd=0.0),
 }
 
+# Conservative non-zero fallback rate so unpinned cloud models never silently bypass max_estimated_cost_usd
+UNKNOWN_CLOUD_FALLBACK_RATE = ModelRate(input_per_1m_usd=0.50, output_per_1m_usd=2.50)
+_LOCAL_ZERO_COST_PROVIDERS = frozenset({"ollama", "deterministic-offline"})
 
-def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    """Return rounded USD estimate for a single LLM call using pinned rates."""
-    rate = MODEL_RATES_USD.get(model, ModelRate(0.0, 0.0))
+
+def estimate_cost_usd(
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    *,
+    provider: str | None = None,
+) -> float:
+    """Return rounded USD estimate for a single LLM call using pinned rates (with conservative cloud fallback)."""
+    if provider in _LOCAL_ZERO_COST_PROVIDERS:
+        return 0.0
+    rate = MODEL_RATES_USD.get(model)
+    if rate is None:
+        # Local Ollama tags (e.g. "llama3.2:latest", "qwen2.5:14b") have ':' or known local prefixes; cloud gets fallback
+        low = (model or "").lower()
+        if ":" in low or low.startswith(("llama3", "qwen", "mistral", "phi", "gemma")):
+            rate = ModelRate(0.0, 0.0)
+        else:
+            rate = UNKNOWN_CLOUD_FALLBACK_RATE
     cost = (
         (max(0, prompt_tokens) / 1_000_000.0) * rate.input_per_1m_usd
         + (max(0, completion_tokens) / 1_000_000.0) * rate.output_per_1m_usd

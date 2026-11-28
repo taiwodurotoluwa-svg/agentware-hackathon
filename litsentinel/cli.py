@@ -1,4 +1,4 @@
-"""Full Typer + Rich CLI for LitSentinel (SPEC.md §8.2, docs/duro.md D4 — Audit-Hardened).
+"""Full Typer + Rich CLI for LitSentinel (SPEC.md §8.2, docs/duro.md D4 — Pass-2 Audit-Hardened).
 
 Commands:
 - `python -m litsentinel demo [--sandbox/--live] [--fresh] [--no-serve]` (`--sandbox` is default!)
@@ -24,13 +24,13 @@ import uvicorn
 from rich.console import Console
 from rich.table import Table
 
-from litsentinel.agent.patrol_runner import PatrolRunner
+from litsentinel.agent.patrol_runner import VALID_PATROL_MODES, PatrolRunner
 from litsentinel.config import Settings, detect_provider_chain, load_watchlist
 from litsentinel.ingest.supervisor import ParserSupervisor
 from litsentinel.integrity.oracles import sync_retraction_index_from_csv
 from litsentinel.security.audit import AuditRegistry, read_audit_entries, verify_audit_log
 from litsentinel.security.kill import KillCoordinator
-from litsentinel.security.policy import PolicyEngine
+from litsentinel.security.policy import PolicyDeniedError, PolicyEngine, assert_path_in_jail
 from litsentinel.security.scrubber import SecretScrubber
 from litsentinel.sim_runner import regenerate_derived_files
 from litsentinel.sse import SSEBroker
@@ -61,6 +61,9 @@ async def _run_inprocess_patrol(
     resume_run_id: str | None = None,
     extend_budget_pct: int = 0,
 ) -> tuple[str, dict]:
+    if mode not in VALID_PATROL_MODES:
+        raise typer.BadParameter(f"Invalid mode '{mode}'. Expected one of: {', '.join(sorted(VALID_PATROL_MODES))}")
+
     cfg.ensure_dirs()
     init_databases(cfg.control_db_path, cfg.vault_db_path)
     watchlist = load_watchlist(cfg.watchlist_path)
@@ -71,7 +74,6 @@ async def _run_inprocess_patrol(
     audit_registry = AuditRegistry(scrubber)
     sse_broker = SSEBroker(scrubber=scrubber, counts_fn=vault_store.counts)
     supervisor = ParserSupervisor(default_timeout_sec=10.0)
-    # Pass scrubber so CLI kill tombstones scrub secrets identically to FastAPI (Audit 4.3.2!)
     kill_coord = KillCoordinator(
         settings=cfg,
         control_store=control_store,
@@ -106,7 +108,6 @@ async def _run_inprocess_patrol(
         parser_supervisor=supervisor,
     )
     run_id = resume_run_id or f"patrol_{uuid.uuid4().hex[:10]}"
-    # Install SIGINT/SIGTERM kill handlers so Ctrl+C seals a valid tombstone instead of leaving RUNNING (Audit 4.3.3!)
     try:
         kill_coord.install_signal_handlers(asyncio.get_running_loop())
     except Exception:
@@ -167,7 +168,6 @@ def demo(
         cfg.ensure_dirs()
         init_databases(cfg.control_db_path, cfg.vault_db_path)
         vault_store = VaultStore(cfg.vault_db_path)
-        # Guard live-ingested artifacts identically to patrol --fresh and POST /api/v1/sandbox/reset (Audit 4.3.4!)
         if vault_store.has_live_artifacts():
             raise typer.BadParameter("Refusing --fresh when vault contains live-ingested artifacts")
         cfg.kill_switch_file.unlink(missing_ok=True)
@@ -193,6 +193,8 @@ def patrol(
     fresh: bool = typer.Option(False, "--fresh", help="Reset sandbox storage before running."),
 ) -> None:
     """Execute a full unattended autonomous patrol from the CLI."""
+    if mode not in VALID_PATROL_MODES:
+        raise typer.BadParameter(f"Invalid --mode '{mode}'. Expected one of: {', '.join(sorted(VALID_PATROL_MODES))}")
     cfg = Settings.from_root()
     run_id, summary = asyncio.run(
         _run_inprocess_patrol(cfg=cfg, mode=mode, provider=provider, fresh=fresh)
@@ -207,20 +209,18 @@ def kill(
     reason: str = typer.Option("cli_operator_halt", "--reason", help="Audit reason for kill."),
     url: str = typer.Option("http://127.0.0.1:8000", "--url", help="Running LitSentinel API base URL."),
 ) -> None:
-    """Trigger the Emergency Kill Switch via sentinel file + local API and print the Tombstone Receipt."""
+    """Trigger the Emergency Kill Switch via local API first (preventing sentinel-before-HTTP race, Audit #11),
+    falling back immediately to .KILL_SWITCH sentinel file if unreachable or non-200."""
     cfg = Settings.from_root()
     cfg.ensure_dirs()
     mode = "halt_and_rollback_run" if rollback else "halt_keep_checkpoints"
-
-    # Always write .KILL_SWITCH sentinel immediately (works even if HTTP server is unreachable!)
-    cfg.kill_switch_file.write_text(f"cli:{mode}:{reason}:{utc_now_iso()}\n", encoding="utf-8")
 
     try:
         resp = httpx.post(
             f"{url.rstrip('/')}/api/v1/kill",
             headers={"X-LitSentinel-Client": "cli", "Content-Type": "application/json"},
             json={"run_id": run_id, "mode": mode, "reason": reason},
-            timeout=5.0,
+            timeout=2.0,
             trust_env=False,
         )
         if resp.status_code == 200:
@@ -228,8 +228,10 @@ def kill(
             console.print("[bold red]EMERGENCY KILL SWITCH EXECUTED[/bold red]")
             console.print_json(json.dumps(tomb, indent=2))
             return
+        cfg.kill_switch_file.write_text(f"cli:{mode}:{reason}:{utc_now_iso()}\n", encoding="utf-8")
         console.print(f"[yellow]API returned HTTP {resp.status_code}: {resp.text} (sentinel .KILL_SWITCH latched).[/yellow]")
     except httpx.HTTPError:
+        cfg.kill_switch_file.write_text(f"cli:{mode}:{reason}:{utc_now_iso()}\n", encoding="utf-8")
         console.print(
             f"[bold yellow]Sentinel latched at {cfg.kill_switch_file}[/bold yellow] "
             "(no local HTTP server reachable; active runners will halt on next boundary)."
@@ -239,14 +241,20 @@ def kill(
 @app.command()
 def resume(
     run_id: str = typer.Argument(..., help="Run ID to resume cleanly from control.db checkpoint."),
-    extend_budget_pct: int = typer.Option(0, "--extend-budget-pct", help="Optional budget extension % (e.g. 50 for HALTED_BUDGET)."),
+    extend_budget_pct: int | None = typer.Option(
+        None,
+        "--extend-budget-pct",
+        help="Optional budget extension % (omit to let HALTED_BUDGET auto-extend by 50%).",
+    ),
     reset_kill: bool = typer.Option(True, "--reset-kill/--no-reset-kill", help="Clear .KILL_SWITCH latch before resuming."),
     url: str = typer.Option("http://127.0.0.1:8000", "--url", help="Running LitSentinel API base URL."),
 ) -> None:
     """Resume a KILLED or HALTED_BUDGET patrol cleanly without overwriting the SHA-256 audit chain."""
     cfg = Settings.from_root()
-    if reset_kill:
-        cfg.kill_switch_file.unlink(missing_ok=True)
+    resume_payload: dict[str, int] = {}
+    if extend_budget_pct is not None:
+        resume_payload["extend_budget_pct"] = extend_budget_pct
+
     try:
         if reset_kill:
             httpx.post(
@@ -259,12 +267,22 @@ def resume(
         resp = httpx.post(
             f"{url.rstrip('/')}/api/v1/runs/{run_id}/resume",
             headers={"X-LitSentinel-Client": "cli", "Content-Type": "application/json"},
-            json={"extend_budget_pct": extend_budget_pct},
+            json=resume_payload,
             timeout=5.0,
             trust_env=False,
         )
     except httpx.ConnectError:
-        # ONLY fall back to in-process execution when NO local HTTP daemon is listening (Audit 4.3.1!)
+        # Offline fallback ONLY when no local HTTP daemon is listening (Audit #9!)
+        if reset_kill:
+            cfg.kill_switch_file.unlink(missing_ok=True)
+        elif cfg.kill_switch_file.exists():
+            console.print("[red]Kill Switch is latched (.KILL_SWITCH present). Pass --reset-kill to resume.[/red]")
+            raise typer.Exit(code=1)
+
+        if not cfg.control_db_path.exists():
+            console.print(f"[red]Run '{run_id}' not found (database not initialized).[/red]")
+            raise typer.Exit(code=1)
+        init_databases(cfg.control_db_path, cfg.vault_db_path)
         control_store = ControlStore(cfg.control_db_path)
         row = control_store.get_run(run_id)
         if not row:
@@ -273,6 +291,11 @@ def resume(
         if row["status"] not in {"KILLED", "HALTED_BUDGET"}:
             console.print(f"[red]Run '{run_id}' has status '{row['status']}' and cannot be resumed.[/red]")
             raise typer.Exit(code=1)
+        resolved_ext = (
+            extend_budget_pct
+            if extend_budget_pct is not None
+            else (50 if row["status"] == "HALTED_BUDGET" else 0)
+        )
         rid, summary = asyncio.run(
             _run_inprocess_patrol(
                 cfg=cfg,
@@ -280,7 +303,7 @@ def resume(
                 provider=str(row["provider_used"]),
                 fresh=False,
                 resume_run_id=run_id,
-                extend_budget_pct=extend_budget_pct or (50 if row["status"] == "HALTED_BUDGET" else 0),
+                extend_budget_pct=resolved_ext,
             )
         )
         _print_patrol_summary(rid, summary, cfg)
@@ -293,7 +316,6 @@ def resume(
         console.print_json(resp.text)
         return
 
-    # Running daemon rejected the resume (e.g. 409 Conflict / 404 / 423) — NEVER start a split-brain local patrol!
     console.print(f"[red]Server rejected resume (HTTP {resp.status_code}): {resp.text}[/red]")
     raise typer.Exit(code=1)
 
@@ -304,7 +326,11 @@ def replay(
 ) -> None:
     """Replay a recorded patrol step-by-step directly from its hash-chained audit JSONL."""
     cfg = Settings.from_root()
-    log_path = cfg.audit_root / f"run_{run_id}.jsonl"
+    try:
+        log_path = assert_path_in_jail(cfg.audit_root / f"run_{run_id}.jsonl", cfg.audit_root)
+    except PolicyDeniedError as exc:
+        console.print(f"[red]Invalid run_id '{run_id}': {exc}[/red]")
+        raise typer.Exit(code=1)
     if not log_path.exists():
         console.print(f"[red]Audit log not found: {log_path}[/red]")
         raise typer.Exit(code=1)

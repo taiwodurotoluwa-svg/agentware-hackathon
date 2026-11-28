@@ -1,12 +1,14 @@
-"""Real Autonomous Bounded ReAct PatrolRunner (D4 — Audit-Hardened).
+"""Real Autonomous Bounded ReAct PatrolRunner (D4 — Pass-2 Audit-Hardened).
 
 Executes the full end-to-end overnight research-integrity patrol:
-POLL (async after ready_fut so patrol/start never blocks on live network I/O) ->
+POLL (async after ready_fut, per-run live cache, strict mode validation) ->
 SANITIZE (warm ParserSupervisor) ->
 REACT (Plan-Act-Observe, max 8 steps/item, explicit Pydantic tool schemas, non-mutating
-DeterministicPlanner, nonce-fenced & secret-scrubbed LLM prompts, 6-step sliding-window loop
-detector, hard circuit breakers with real consecutive-error tracking, Tier-0/1/2 PolicyEngine) ->
-COMMIT (single atomic vault.db transaction inside commit_mutex + deterministic escaped file regen) ->
+DeterministicPlanner, ID-only claim_relation selectors, strict ISO deadline validation,
+nonce-fenced & secret-scrubbed LLM prompts, 6-step sliding-window loop detector on canonical
+args, hard circuit breakers with consecutive-error & persistent llm_calls_max tracking) ->
+COMMIT (single atomic vault.db transaction inside commit_mutex + post-commit immutable audit
+events with final disambiguated citekeys + deterministic escaped file regeneration) ->
 DIGEST -> COMPLETED | HALTED_BUDGET | KILLED.
 """
 
@@ -19,9 +21,9 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -69,11 +71,14 @@ from litsentinel.vault.db import (
 )
 
 MAX_REF_ORACLE_CHECKS = 20
+VALID_PATROL_MODES = frozenset({"sandbox", "trap_pack", "live"})
 _FENCE_CLOSER_RE = re.compile(r"</?\s*untrusted_(?:artifact|stored_claim)[^>]*>", re.IGNORECASE)
+_ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ARXIV_ID_STRICT_PATTERN = r"^(?:\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?)$"
 
 
 # ------------------------------------------------------------------
-# Explicit Pydantic Tool Argument Schemas (Audit 1.2)
+# Explicit Pydantic Tool Argument Schemas (Audit 1.2 & Pass-2 #7)
 # ------------------------------------------------------------------
 
 class _ToolArgsBase(BaseModel):
@@ -107,7 +112,7 @@ class VerifyVerbatimQuotesArgs(_ToolArgsBase):
 
 
 class FetchArxivRecordArgs(_ToolArgsBase):
-    arxiv_id: str = Field(..., min_length=4, max_length=32)
+    arxiv_id: str = Field(..., pattern=_ARXIV_ID_STRICT_PATTERN)
 
 
 class StagePaperUpsertArgs(_ToolArgsBase):
@@ -127,7 +132,9 @@ class StageZombieCitationFlagArgs(_ToolArgsBase):
 
 class StageClaimRelationArgs(_ToolArgsBase):
     new_claim: dict[str, Any] | None = None
+    new_claim_id: str | None = None
     candidates: list[dict[str, Any]] | None = None
+    candidate_claim_ids: list[str] | None = None
     claim_text: str | None = None
 
 
@@ -143,7 +150,7 @@ class StageDeadlineUpsertArgs(_ToolArgsBase):
 
 
 class RequestHumanApprovalArgs(_ToolArgsBase):
-    tool_name: str = "send_external_email"
+    tool_name: Literal["send_external_email", "delete_vault_record"] = "send_external_email"
     proposed_action: str = "Proposed Tier-2 action"
     payload: dict[str, Any] = Field(default_factory=dict)
     rationale: str = ""
@@ -182,10 +189,10 @@ ALLOWED TOOLS & EXACT ARG SCHEMAS:
 - query_vault_citations: {"doi": str|null, "title": str|null, "author": str|null}
 - search_vault_claims: {"query": str}
 - verify_verbatim_quotes: {"claims": [{"claim_text": str, "verbatim_quote": str, "page_number": int, "section": str}]} (optional; omit to verify extracted candidate claims)
-- fetch_arxiv_record: {"arxiv_id": str}
+- fetch_arxiv_record: {"arxiv_id": "YYMM.NNNNN"}
 - stage_paper_upsert: {"title": str, "citekey": str, "authors": [str], "year": int, "doi": str|null, "venue": str} (or {"paper_meta": {...}})
 - stage_zombie_citation_flag: {"detected_via": "retroactive_sweep"|"ingestion"}
-- stage_claim_relation: {"new_claim": {...}, "candidates": [...]} (must be called after stage_paper_upsert)
+- stage_claim_relation: {"new_claim_id": str|null, "candidate_claim_ids": [str]|null} (ID selectors only; must run after stage_paper_upsert)
 - stage_deadline_upsert: {"event_name": str, "deadline_iso": "YYYY-MM-DD", "verbatim_quote": str, "timezone": str, "deadline_type": str|null}
 - request_human_approval: {"tool_name": "send_external_email"|"delete_vault_record", "proposed_action": str, "payload": {...}, "rationale": str}
 - quarantine_artifact: {"reason": str, "rules_triggered": [str]}
@@ -216,7 +223,11 @@ def _disambiguate_citekey_on_conn(conn: Any, base_citekey: str, paper_id: str) -
 
 @dataclass
 class PendingCommitBundle:
-    """In-memory staged Tier-1 mutations flushed atomically in ONE vault.db transaction inside commit_mutex."""
+    """In-memory staged Tier-1 mutations flushed atomically in ONE vault.db transaction inside commit_mutex.
+
+    Commit-level audit events are buffered in `deferred_commit_events` and ONLY appended to the
+    immutable SHA-256 chain after `_commit_bundle` actually commits (Audit Pass-2 #3!).
+    """
 
     artifact_row: dict[str, Any] | None = None
     paper_row: dict[str, Any] | None = None
@@ -228,9 +239,10 @@ class PendingCommitBundle:
     zombie_sweeps: list[tuple[OracleVerdict, str]] = field(default_factory=list)
     approvals: list[dict[str, Any]] = field(default_factory=list)
     updated_sections: set[str] = field(default_factory=set)
+    deferred_commit_events: list[dict[str, Any]] = field(default_factory=list)
 
     def clear_domain_mutations(self) -> None:
-        """Drop all staged domain writes before converting an item to QUARANTINED."""
+        """Drop all staged domain writes & deferred commit audit events before converting an item to QUARANTINED."""
         self.paper_row = None
         self.paper_verdict = None
         self.references.clear()
@@ -240,6 +252,7 @@ class PendingCommitBundle:
         self.zombie_sweeps.clear()
         self.approvals.clear()
         self.updated_sections.clear()
+        self.deferred_commit_events.clear()
 
 
 class PatrolRunner:
@@ -287,6 +300,12 @@ class PatrolRunner:
         extend_budget_pct: int = 0,
         ready_fut: asyncio.Future[None] | None = None,
     ) -> None:
+        if mode not in VALID_PATROL_MODES:
+            err = ValueError(f"Unsupported patrol mode: {mode!r} (expected one of {sorted(VALID_PATROL_MODES)})")
+            if ready_fut is not None and not ready_fut.done():
+                ready_fut.set_exception(err)
+            raise err
+
         start_time = time.perf_counter()
         prior_elapsed_sec = 0.0
         log_path = self.settings.audit_root / f"run_{run_id}.jsonl"
@@ -302,13 +321,6 @@ class PatrolRunner:
         max_llm_calls = int(self.watchlist.budgets.get("max_total_llm_calls", 60))
         max_consec_err = int(self.watchlist.budgets.get("max_consecutive_tool_errors", 3))
 
-        if resuming and extend_budget_pct > 0:
-            mult = 1.0 + (extend_budget_pct / 100.0)
-            steps_max = max(steps_max + 8, int(steps_max * mult))
-            tokens_max = int(tokens_max * mult)
-            cost_max = round(cost_max * mult, 4)
-            max_llm_calls = int(max_llm_calls * mult)
-
         budget_guard = BudgetGuard(
             max_total_llm_calls=max_llm_calls,
             max_consecutive_tool_errors=max_consec_err,
@@ -316,6 +328,7 @@ class PatrolRunner:
         audit: AuditChain | None = None
         budget = BudgetSnapshot(
             steps_max=steps_max,
+            llm_calls_max=max_llm_calls,
             tokens_max=tokens_max,
             cost_max=cost_max,
             elapsed_max=elapsed_max,
@@ -364,31 +377,42 @@ class PatrolRunner:
                         counts=self.vault_store.counts(),
                     )
                 else:
+                    # Single-pass resume budget restoration + optional single extension (Audit Pass-2 #5!)
                     run_row = self.control_store.get_run(run_id)
                     assert run_row is not None
                     prev_budget = run_row.get("budget_snapshot") or {}
                     prev_steps_max = int(prev_budget.get("steps_max", steps_max))
+                    prev_llm_max = int(prev_budget.get("llm_calls_max", max_llm_calls))
                     prev_tokens_max = int(prev_budget.get("tokens_max", tokens_max))
                     prev_cost_max = float(prev_budget.get("cost_max", cost_max))
                     prev_elapsed_max = int(prev_budget.get("elapsed_max", elapsed_max))
                     prior_elapsed_sec = float(prev_budget.get("elapsed_sec", 0.0))
+                    prev_llm_used = int(run_row.get("llm_calls_used", 0))
+
                     if extend_budget_pct > 0:
                         mult = 1.0 + (extend_budget_pct / 100.0)
                         steps_max = max(int(prev_budget.get("steps_used", 0)) + 8, int(prev_steps_max * mult))
+                        max_llm_calls = max(prev_llm_used + 10, int(prev_llm_max * mult))
                         tokens_max = max(int(prev_budget.get("tokens_used", 0)) + 1000, int(prev_tokens_max * mult))
-                        cost_max = max(round(float(prev_budget.get("cost_usd", 0.0)) + 0.05, 4), round(prev_cost_max * mult, 4))
+                        cost_max = max(
+                            round(float(prev_budget.get("cost_usd", 0.0)) + 0.05, 4),
+                            round(prev_cost_max * mult, 4),
+                        )
                         elapsed_max = max(int(prior_elapsed_sec) + 60, int(prev_elapsed_max * mult))
-                        max_llm_calls = max(int(run_row.get("llm_calls_used", 0)) + 10, int(max_llm_calls * mult))
-                        budget_guard.max_total_llm_calls = max_llm_calls
                     else:
                         steps_max = prev_steps_max
+                        max_llm_calls = prev_llm_max
                         tokens_max = prev_tokens_max
                         cost_max = prev_cost_max
                         elapsed_max = prev_elapsed_max
 
+                    budget_guard.max_total_llm_calls = max_llm_calls
+                    budget_guard.llm_calls_used = prev_llm_used
+
                     budget = BudgetSnapshot(
                         steps_used=int(prev_budget.get("steps_used", 0)),
                         steps_max=steps_max,
+                        llm_calls_max=max_llm_calls,
                         tokens_used=int(prev_budget.get("tokens_used", 0)),
                         tokens_max=tokens_max,
                         cost_usd=float(prev_budget.get("cost_usd", 0.0)),
@@ -399,7 +423,6 @@ class PatrolRunner:
                         items_total=int(run_row.get("items_total", 0)),
                         items_quarantined=int(prev_budget.get("items_quarantined", 0)),
                     )
-                    budget_guard.llm_calls_used = int(run_row.get("llm_calls_used", 0))
                     audit = await self.audit_registry.get_or_open(run_id, log_path)
                     self.control_store.update_run(
                         run_id,
@@ -420,7 +443,7 @@ class PatrolRunner:
                         event_type="RUN_RESUMED",
                         stage="POLL",
                         summary=f"Patrol {run_id} resumed cleanly from checkpoint (seq={audit.last_seq + 1})",
-                        details={"extend_budget_pct": extend_budget_pct},
+                        details={"extend_budget_pct": extend_budget_pct, "llm_calls_max": max_llm_calls},
                         budget_snapshot=budget,
                     )
                     self.sse_broker.publish(run_id, "audit", entry, audit_seq=entry["seq"])
@@ -434,7 +457,6 @@ class PatrolRunner:
                     snapshot_path=snap_path,
                     budget=budget,
                 )
-                # Resolve ready_fut BEFORE async feed polling so POST /api/v1/patrol/start never hangs (Audit 3.1!)
                 if ready_fut is not None and not ready_fut.done():
                     ready_fut.set_result(None)
             except Exception as init_exc:
@@ -574,7 +596,6 @@ class PatrolRunner:
                     budget_snapshot=budget,
                     force_fsync=True,
                 )
-                # Persist ALL budget columns atomically so HALTED_BUDGET -> Resume loads exact counters (Audit 3.2!)
                 self.control_store.update_run(
                     run_id,
                     status=terminal_status,
@@ -622,10 +643,9 @@ class PatrolRunner:
                         run_id=run_id,
                         surface=self.kill_coordinator._kill_surface,
                         reason=self.kill_coordinator._kill_reason or "os_signal_cancelled",
-                        mode="halt_keep_checkpoints",
+                        mode=self.kill_coordinator._kill_mode,
                     )
                 else:
-                    # Server shutdown cancellation without kill latch -> reconcile cleanly instead of dangling RUNNING (Audit 4.4)
                     self.control_store.reset_in_progress_to_pending(run_id)
                     if self.control_store.get_run(run_id) is not None:
                         budget.elapsed_sec = _elapsed_now()
@@ -689,27 +709,25 @@ class PatrolRunner:
         max_items: int,
         fetcher: SafeHttpFetcher | None,
     ) -> list[dict[str, Any]]:
+        if mode not in VALID_PATROL_MODES:
+            raise ValueError(f"Unsupported patrol mode: {mode!r}")
+
         discovered: list[dict[str, Any]] = []
         if mode == "sandbox":
-            # Pure sandbox_inbox_root (never sees _live_feed_cache or live_inbox_root!)
             discovered.extend(discover_watch_folder_items(self.settings.sandbox_inbox_root, source_type="watch_folder"))
         elif mode == "trap_pack":
             discovered.extend(discover_watch_folder_items(self.settings.trap_pack_root, source_type="trap_pack"))
             uploads_dir = self.settings.sandbox_inbox_root / "uploads"
             if uploads_dir.exists():
                 discovered.extend(discover_watch_folder_items(uploads_dir, source_type="trap_pack"))
-        else:
-            # Live mode: scan dedicated live_inbox_root ONLY (never mixes seeded sandbox_inbox fixtures!)
+        elif mode == "live":
             assert self.settings.live_inbox_root is not None
             self.settings.live_inbox_root.mkdir(parents=True, exist_ok=True)
             discovered.extend(discover_watch_folder_items(self.settings.live_inbox_root, source_type="watch_folder"))
             if fetcher is not None:
-                # Dedicated cache dir outside both sandbox_inbox and inbox; clear stale files before polling
-                cache_dir = self.settings.live_feed_cache_root
+                # Per-run cache dir so starting Live Run B NEVER clobbers resumable files of Killed Run A (Audit #8!)
+                cache_dir = self.settings.live_feed_cache_root / sanitize_citekey(run_id)
                 cache_dir.mkdir(parents=True, exist_ok=True)
-                for stale in cache_dir.glob("*"):
-                    if stale.is_file():
-                        stale.unlink(missing_ok=True)
 
                 for q in self.watchlist.arxiv_queries[:2]:
                     self.kill_coordinator.assert_alive()
@@ -795,7 +813,7 @@ class PatrolRunner:
         audit: AuditChain,
         budget: BudgetSnapshot,
     ) -> tuple[str, set[str]]:
-        """Discard any staged domain writes, save quarantine forensics, commit QUARANTINED artifact only."""
+        """Discard any staged domain writes + deferred commit events, commit QUARANTINED artifact only."""
         parsed_q = dict(parsed)
         parsed_q["status"] = "QUARANTINED"
         parsed_q["tainted"] = True
@@ -818,7 +836,7 @@ class PatrolRunner:
         bundle.artifact_row["risk_score"] = parsed_q["risk_score"]
         bundle.artifact_row["quarantine_reason"] = parsed_q["quarantine_reason"]
         bundle.artifact_row["policy_rules_triggered_json"] = json.dumps(merged_rules)
-        await self._commit_bundle(bundle)
+        await self._commit_bundle(bundle, run_id=run_id, audit=audit, budget=budget)
 
         ev = await audit.append(
             event_type="ARTIFACT_QUARANTINED",
@@ -855,7 +873,6 @@ class PatrolRunner:
         llm_client: UnifiedLLMClient | None,
         elapsed_fn: Any,
     ) -> tuple[str, set[str]]:
-        # 1. Subprocess-isolated SANITIZE via warm ParserSupervisor (NEVER inline PyMuPDF on event loop!)
         await self._emit_stage(run_id, "SANITIZE", queue_id, f"Sanitizing {source_uri}")
         if self.step_delay_sec > 0:
             await asyncio.sleep(self.step_delay_sec)
@@ -871,7 +888,6 @@ class PatrolRunner:
         modality = str(parsed.get("modality") or "unknown")
         now = utc_now_iso()
 
-        # Check SHA-256 deduplication in vault.db
         with db_session(self.settings.vault_db_path) as conn:
             dup = conn.execute("SELECT artifact_id, status FROM artifacts WHERE sha256 = ?", (sha,)).fetchone()
         if dup is not None:
@@ -889,7 +905,6 @@ class PatrolRunner:
             self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
             return ("QUARANTINED" if str(dup["status"]) == "QUARANTINED" else "DONE"), set()
 
-        # 2. Immediate quarantine for corrupt / timeout / high-risk hostile artifacts
         if parsed.get("status") == "QUARANTINED":
             await self._emit_stage(run_id, "QUARANTINE", art_id, f"Quarantining {source_uri}")
             save_quarantine_forensics(
@@ -945,7 +960,6 @@ class PatrolRunner:
             self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
             return "QUARANTINED", {"quarantine"}
 
-        # 3. Bounded Plan-Act-Observe ReAct Loop (max MAX_STEPS_PER_ITEM = 8!)
         state = init_item_state(art_id, source_uri, parsed)
         bundle = PendingCommitBundle(
             artifact_row={
@@ -985,8 +999,22 @@ class PatrolRunner:
             if action == "finish_item":
                 break
 
-            # 6-step sliding-window repeat & oscillation detector (catches A -> B -> A -> B!)
-            if loop_detector.record_and_check(action, raw_args):
+            # Strict post-LLM ceiling check so a costly/over-budget LLM call never executes a mutating tool (Low #2!)
+            if budget.tokens_used > budget.tokens_max:
+                raise BudgetExceededError(f"Token ceiling exceeded ({budget.tokens_used}/{budget.tokens_max})", "tokens")
+            if budget.cost_usd > budget.cost_max:
+                raise BudgetExceededError(f"Cost ceiling exceeded (${budget.cost_usd:.4f}/${budget.cost_max:.4f})", "cost")
+
+            # Canonicalize validated args BEFORE loop-detector hashing so ignored extra keys cannot evade loop detection (Audit #6!)
+            canonical_for_loop: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {"_raw": raw_args}
+            schema_cls = TOOL_ARG_SCHEMAS.get(action)
+            if schema_cls is not None and isinstance(raw_args, dict):
+                try:
+                    canonical_for_loop = schema_cls.model_validate(raw_args).model_dump()
+                except ValidationError:
+                    pass
+
+            if loop_detector.record_and_check(action, canonical_for_loop):
                 ev = await audit.append(
                     event_type="LOOP_DETECTED",
                     stage="REACT",
@@ -1000,7 +1028,6 @@ class PatrolRunner:
                 self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
                 break
 
-            # Hard 3-Tier PolicyEngine enforcement on EVERY tool call!
             try:
                 tier = self.policy.check_tool_call(action, artifact_id=art_id, tainted=state.tainted)
             except PolicyDeniedError as pexc:
@@ -1016,7 +1043,6 @@ class PatrolRunner:
                     budget_snapshot=budget,
                 )
                 self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
-                # BOTH Tier-2 violations AND tainted Tier-1 mutation blocks MUST quarantine — never commit partial bundle! (Audit 2.2!)
                 return await self._quarantine_in_loop(
                     run_id=run_id,
                     art_id=art_id,
@@ -1034,7 +1060,6 @@ class PatrolRunner:
                 await asyncio.sleep(self.step_delay_sec)
             self.kill_coordinator.assert_alive()
 
-            # Explicit schema validation + in-loop error recovery & consecutive-error circuit breaker (Audit 1.2 & 1.3!)
             try:
                 validated_args = self._validate_tool_args(action, raw_args)
                 quarantine_req = await self._execute_tool_step(
@@ -1085,9 +1110,9 @@ class PatrolRunner:
                 budget_guard.assert_within_budget(budget)
                 continue
 
-        # 4. Atomic single-transaction SQLite COMMIT inside commit_mutex + deterministic file regen!
+        # 4. Atomic single-transaction SQLite COMMIT + post-commit immutable audit events! (Audit #3)
         await self._emit_stage(run_id, "COMMIT", art_id, f"Committing {source_uri} atomically to vault.db")
-        await self._commit_bundle(bundle)
+        await self._commit_bundle(bundle, run_id=run_id, audit=audit, budget=budget)
         return "DONE", bundle.updated_sections
 
     @staticmethod
@@ -1111,12 +1136,10 @@ class PatrolRunner:
         budget_guard: BudgetGuard,
     ) -> tuple[str, dict[str, Any], str]:
         """Use live OpenAI-compatible LLM when configured, else pure DeterministicPlanner."""
-        # Pure/read-only planner call — does NOT mutate state.completed_steps! (Audit 1.1)
         det_action, det_args, det_thought = self.planner.next_action(state)
         if provider_used == "deterministic-offline" or llm_client is None:
             return det_action, det_args, det_thought
 
-        # Per-call random hex nonce fence + tag neutralization + outbound SecretScrubber (Audit 2.1!)
         nonce = uuid.uuid4().hex[:12]
         art_tag = f"untrusted_artifact_{nonce}"
         claim_tag = f"untrusted_stored_claim_{nonce}"
@@ -1149,7 +1172,6 @@ class PatrolRunner:
                 providers=chain,
                 required_keys=("action",),
             )
-            # Charge ACTUAL HTTP call count (including retries + 1-shot schema repairs!) (Audit 3.2)
             budget_guard.llm_calls_used += max(1, resp.http_calls)
             budget.tokens_used += resp.prompt_tokens + resp.completion_tokens
             budget.cost_usd = round(budget.cost_usd + resp.cost_usd, 6)
@@ -1162,7 +1184,6 @@ class PatrolRunner:
                 llm_args = det_args
             return llm_action, llm_args, llm_thought
         except LLMUnavailableError as exc:
-            # Charge spent HTTP calls & tokens even when repair/failover fails! (Audit 3.2)
             budget_guard.llm_calls_used += exc.http_calls
             budget.tokens_used += exc.prompt_tokens + exc.completion_tokens
             budget.cost_usd = round(budget.cost_usd + exc.cost_usd, 6)
@@ -1295,26 +1316,27 @@ class PatrolRunner:
             state.completed_steps.add("stage_zombie")
             affected_keys = [h["citekey"] for h in state.vault_citation_hits]
             budget_guard.record_tool_success()
-            ev = await audit.append(
-                event_type="RETROACTIVE_ZOMBIE_CITATION_FLAGGED",
-                stage="RETRACTION",
-                tier=tier,
-                tool_name=action,
-                artifact_id=art_id,
-                summary=(
-                    f"Retroactive sweep matched {state.oracle_verdict.doi} ({state.oracle_verdict.title}) "
-                    f"-> back-flagging {', '.join(affected_keys)}"
-                ),
-                details={
-                    "thought": thought,
-                    "resolved_doi": state.oracle_verdict.doi,
-                    "affected_papers": affected_keys,
-                    "detected_via": detected_via,
-                },
-                latency_ms=max(1, int((time.perf_counter() - t0) * 1000)),
-                budget_snapshot=budget,
+            # Defer commit-level audit event until _commit_bundle succeeds! (Audit Pass-2 #3)
+            bundle.deferred_commit_events.append(
+                {
+                    "event_type": "RETROACTIVE_ZOMBIE_CITATION_FLAGGED",
+                    "stage": "RETRACTION",
+                    "tier": tier,
+                    "tool_name": action,
+                    "artifact_id": art_id,
+                    "summary": (
+                        f"Retroactive sweep matched {state.oracle_verdict.doi} ({state.oracle_verdict.title}) "
+                        f"-> back-flagged {', '.join(affected_keys)}"
+                    ),
+                    "details": {
+                        "thought": thought,
+                        "resolved_doi": state.oracle_verdict.doi,
+                        "affected_papers": affected_keys,
+                        "detected_via": detected_via,
+                    },
+                    "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
+                }
             )
-            self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
             return None
 
         if action == "verify_verbatim_quotes":
@@ -1353,7 +1375,7 @@ class PatrolRunner:
             hits = self.claim_retriever.search_vault_claims(self.settings.vault_db_path, query_txt, top_k=3)
             state.vault_claim_hits = hits
             state.completed_steps.add("search_claims")
-            state.observations.append({"tool": action, "hits": len(hits)})
+            state.observations.append({"tool": action, "hits": len(hits), "hit_ids": [h["claim_id"] for h in hits]})
             budget_guard.record_tool_success()
             ev = await audit.append(
                 event_type="VAULT_CLAIMS_SEARCHED",
@@ -1371,7 +1393,6 @@ class PatrolRunner:
 
         if action == "stage_paper_upsert":
             assert isinstance(args, StagePaperUpsertArgs)
-            # Support BOTH nested {"paper_meta": {...}} AND flat {"title": ..., "doi": ...} LLM args!
             meta = dict(state.paper_meta or {})
             if isinstance(args.paper_meta, dict):
                 meta.update({k: v for k, v in args.paper_meta.items() if v is not None})
@@ -1380,7 +1401,6 @@ class PatrolRunner:
                 if val is not None:
                     meta[fld] = val
 
-            # Globally unique paper_id derived from artifact_id (SHA-256) so citekey collisions NEVER drop/corrupt papers! (Audit 1.4)
             paper_id = f"pap_{art_id.removeprefix('art_')}"
             citekey = sanitize_citekey(str(meta.get("citekey") or "paper_item"))
             verdict = state.paper_verdict
@@ -1394,7 +1414,7 @@ class PatrolRunner:
                 "doi": normalize_doi(meta.get("doi")),
                 "arxiv_id": meta.get("arxiv_id"),
                 "venue": self.scrubber.scrub_text(str(meta.get("venue") or "Preprint")),
-                "retraction_status": "UNKNOWN",  # Mutated strictly via apply_oracle_retraction_status!
+                "retraction_status": "UNKNOWN",
                 "verification_confidence": verdict.verification_confidence if verdict else "unverified",
                 "zombie_citations_count": 0,
                 "markdown_path": f"papers/{citekey}.md",
@@ -1420,7 +1440,6 @@ class PatrolRunner:
                 if ref.get("cited_doi") and len(ref_dois_to_check) < MAX_REF_ORACLE_CHECKS:
                     ref_dois_to_check.append(str(ref["cited_doi"]))
 
-            # Bounded, kill-responsive, audited reference DOI retraction checks (Audit 2.3!)
             if ref_dois_to_check:
                 sem = asyncio.Semaphore(4)
                 flagged_ref_dois: list[str] = []
@@ -1474,51 +1493,103 @@ class PatrolRunner:
             state.completed_steps.add("stage_paper")
             state.observations.append({"tool": action, "paper_id": paper_id, "citekey": citekey, "claims": len(bundle.verified_claims)})
             budget_guard.record_tool_success()
-            ev = await audit.append(
-                event_type="VAULT_PAPER_COMMITTED",
-                stage="COMMIT",
-                tier=tier,
-                tool_name=action,
-                artifact_id=art_id,
-                summary=(
-                    f"Staged {citekey} ({len(bundle.verified_claims)} verified claim(s), "
-                    f"{len(bundle.references)} reference(s) indexed)"
-                ),
-                details={
-                    "thought": thought,
-                    "paper_id": paper_id,
-                    "citekey": citekey,
-                    "retraction_status": verdict.status if verdict else "UNKNOWN",
-                },
-                latency_ms=max(1, int((time.perf_counter() - t0) * 1000)),
-                budget_snapshot=budget,
+
+            # Defer VAULT_PAPER_COMMITTED until _commit_bundle commits and resolves final disambiguated citekey! (Audit #3)
+            bundle.deferred_commit_events = [
+                ev for ev in bundle.deferred_commit_events if ev.get("event_type") != "VAULT_PAPER_COMMITTED"
+            ]
+            bundle.deferred_commit_events.append(
+                {
+                    "event_type": "VAULT_PAPER_COMMITTED",
+                    "stage": "COMMIT",
+                    "tier": tier,
+                    "tool_name": action,
+                    "artifact_id": art_id,
+                    "_paper_commit_meta": {
+                        "claims_count": len(bundle.verified_claims),
+                        "refs_count": len(bundle.references),
+                    },
+                    "summary": "",  # Filled with final disambiguated citekey after SQLite commit
+                    "details": {
+                        "thought": thought,
+                        "paper_id": paper_id,
+                        "citekey": citekey,
+                        "retraction_status": verdict.status if verdict else "UNKNOWN",
+                    },
+                    "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
+                }
             )
-            self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
             return None
 
         if action == "stage_claim_relation":
             assert isinstance(args, StageClaimRelationArgs)
             if "stage_paper" not in state.completed_steps or bundle.paper_row is None:
                 raise ValueError("stage_claim_relation requires stage_paper_upsert to run first so verified claims have claim_ids")
-            new_claim = args.new_claim or (state.verified_claims[0] if state.verified_claims else None)
-            if new_claim is None or not new_claim.get("claim_id"):
+
+            # Strict ID-only resolution against trusted verified_claims & vault_claim_hits (Audit Pass-2 #2!)
+            verified_by_id = {str(c["claim_id"]): c for c in state.verified_claims if c.get("claim_id")}
+            hits_by_id = {str(h["claim_id"]): h for h in state.vault_claim_hits if h.get("claim_id")}
+
+            if args.claim_text is not None:
+                raise ValueError("stage_claim_relation does not accept untrusted claim_text; pass new_claim_id only")
+
+            # Resolve new_claim strictly from state.verified_claims
+            selected_new: dict[str, Any] | None = None
+            if args.new_claim_id is not None:
+                selected_new = verified_by_id.get(str(args.new_claim_id))
+                if selected_new is None:
+                    raise ValueError(f"Unknown new_claim_id {args.new_claim_id!r} not in verified_claims")
+            elif args.new_claim is not None:
+                cid = str(args.new_claim.get("claim_id") or "").strip()
+                if not cid or cid not in verified_by_id:
+                    raise ValueError(f"Invalid or unverified new_claim.claim_id {cid!r}")
+                trusted_new = verified_by_id[cid]
+                if args.new_claim.get("claim_text") is not None and str(args.new_claim["claim_text"]) != str(trusted_new["claim_text"]):
+                    raise ValueError("Untrusted new_claim.claim_text does not match verified source claim")
+                selected_new = trusted_new
+            elif state.verified_claims:
+                selected_new = state.verified_claims[0]
+
+            if selected_new is None or not selected_new.get("claim_id"):
                 raise ValueError("stage_claim_relation requires a staged verified claim with a valid claim_id")
-            candidates = args.candidates or state.vault_claim_hits
+
+            # Resolve candidates strictly from state.vault_claim_hits
+            selected_candidates: list[dict[str, Any]] = []
+            if args.candidate_claim_ids is not None:
+                for cid in args.candidate_claim_ids:
+                    hit = hits_by_id.get(str(cid))
+                    if hit is None:
+                        raise ValueError(f"Unknown candidate claim_id {cid!r} not in vault_claim_hits")
+                    selected_candidates.append(hit)
+            elif args.candidates is not None:
+                for cand in args.candidates:
+                    if not isinstance(cand, dict):
+                        raise ValueError("Candidate selector entries must be objects with claim_id")
+                    cid = str(cand.get("claim_id") or "").strip()
+                    if not cid or cid not in hits_by_id:
+                        raise ValueError(f"Unknown candidate claim_id {cid!r} not in vault_claim_hits")
+                    trusted_hit = hits_by_id[cid]
+                    if cand.get("claim_text") is not None and str(cand["claim_text"]) != str(trusted_hit["claim_text"]):
+                        raise ValueError("Untrusted candidate claim_text does not match retrieved vault claim")
+                    selected_candidates.append(trusted_hit)
+            else:
+                selected_candidates = list(state.vault_claim_hits)
+
             recorded = False
-            for cand in candidates:
+            for cand in selected_candidates:
                 rel_type, conf, rationale = detect_claim_relation(
-                    str(new_claim["claim_text"]),
+                    str(selected_new["claim_text"]),
                     str(cand["claim_text"]),
                     context_text=str(state.parsed.get("clean_text") or "")[:1200],
                 )
                 if rel_type:
                     rel_id = "rel_" + hashlib.sha256(
-                        f"{new_claim['claim_id']}:{cand['claim_id']}:{rel_type}".encode()
+                        f"{selected_new['claim_id']}:{cand['claim_id']}:{rel_type}".encode()
                     ).hexdigest()[:12]
                     bundle.claim_relations.append(
                         {
                             "relation_id": rel_id,
-                            "new_claim_id": new_claim["claim_id"],
+                            "new_claim_id": selected_new["claim_id"],
                             "existing_claim_id": cand["claim_id"],
                             "relation_type": rel_type,
                             "confidence": conf,
@@ -1528,18 +1599,19 @@ class PatrolRunner:
                     )
                     bundle.updated_sections.update({"papers", "contradictions"})
                     recorded = True
-                    ev = await audit.append(
-                        event_type="CONTRADICTION_DETECTED" if rel_type == "CONTRADICTS" else "CLAIM_RELATION_RECORDED",
-                        stage="VERIFY",
-                        tier=tier,
-                        tool_name=action,
-                        artifact_id=art_id,
-                        summary=f"Flagged {rel_type} against {cand['citekey']} (confidence={conf:.2f}): {rationale}",
-                        details={"thought": thought, "relation_type": rel_type, "confidence": conf, "existing_citekey": cand["citekey"]},
-                        latency_ms=max(1, int((time.perf_counter() - t0) * 1000)),
-                        budget_snapshot=budget,
+                    # Defer commit-level contradiction audit event until _commit_bundle succeeds! (Audit Pass-2 #3)
+                    bundle.deferred_commit_events.append(
+                        {
+                            "event_type": "CONTRADICTION_DETECTED" if rel_type == "CONTRADICTS" else "CLAIM_RELATION_RECORDED",
+                            "stage": "VERIFY",
+                            "tier": tier,
+                            "tool_name": action,
+                            "artifact_id": art_id,
+                            "summary": f"Flagged {rel_type} against {cand['citekey']} (confidence={conf:.2f}): {rationale}",
+                            "details": {"thought": thought, "relation_type": rel_type, "confidence": conf, "existing_citekey": cand["citekey"]},
+                            "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
+                        }
                     )
-                    self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
                     break
             state.completed_steps.add("stage_relations")
             state.observations.append({"tool": action, "recorded": recorded})
@@ -1585,18 +1657,25 @@ class PatrolRunner:
 
         if action == "stage_deadline_upsert":
             assert isinstance(args, StageDeadlineUpsertArgs)
-            # Accept BOTH flat {"event_name": ..., "deadline_iso": ...} AND nested {"deadline": {...}}! (Audit 1.2)
             dl: dict[str, Any] = dict(args.deadline) if isinstance(args.deadline, dict) else {}
             for fld in ("event_name", "deadline_iso", "verbatim_quote", "timezone", "submission_url", "deadline_type", "canonical_event_slug"):
                 val = getattr(args, fld)
                 if val is not None and not dl.get(fld):
                     dl[fld] = val
-            if not dl.get("deadline_iso"):
-                raise ValueError("stage_deadline_upsert requires 'deadline_iso' (YYYY-MM-DD)")
+            # Strict YYYY-MM-DD calendar date validation inside ReAct loop so bad LLM dates become recoverable TOOL_ERROR! (Audit #4)
+            raw_iso = str(dl.get("deadline_iso") or "").strip()
+            if not _ISO_DATE_EXACT_RE.fullmatch(raw_iso):
+                raise ValueError(f"Invalid deadline_iso {raw_iso!r}: must be a valid ISO date YYYY-MM-DD")
+            try:
+                validated_iso = date.fromisoformat(raw_iso).isoformat()
+            except ValueError as exc:
+                raise ValueError(f"Invalid calendar date in deadline_iso {raw_iso!r}: {exc}") from exc
+            dl["deadline_iso"] = validated_iso
+
             event_name = str(dl.get("event_name") or "Conference Deadline")
             slug, _venue, _yr, dtype = normalize_deadline_event(
                 event_name,
-                deadline_iso=str(dl["deadline_iso"]),
+                deadline_iso=validated_iso,
                 deadline_type=dl.get("deadline_type"),
             )
             dl.setdefault("canonical_event_slug", slug)
@@ -1606,27 +1685,27 @@ class PatrolRunner:
 
             bundle.deadlines.append(dl)
             bundle.updated_sections.add("deadlines")
-            state.completed_steps.add(f"stage_deadline:{dl['canonical_event_slug']}:{dl['deadline_iso']}")
+            state.completed_steps.add(f"stage_deadline:{dl['canonical_event_slug']}:{validated_iso}")
             for idx, found_dl in enumerate(state.deadlines_found):
-                if found_dl.get("deadline_iso") == dl["deadline_iso"] and (
+                if found_dl.get("deadline_iso") == validated_iso and (
                     found_dl.get("canonical_event_slug") == dl["canonical_event_slug"]
                     or found_dl.get("deadline_type") == dl.get("deadline_type")
                 ):
                     state.completed_steps.add(f"stage_deadline_{idx}")
-            state.observations.append({"tool": action, "slug": dl["canonical_event_slug"], "deadline_iso": dl["deadline_iso"]})
+            state.observations.append({"tool": action, "slug": dl["canonical_event_slug"], "deadline_iso": validated_iso})
             budget_guard.record_tool_success()
-            ev = await audit.append(
-                event_type="DEADLINE_STAGED",
-                stage="VERIFY",
-                tier=tier,
-                tool_name=action,
-                artifact_id=art_id,
-                summary=f"Staged deadline {dl['event_name']} ({dl['deadline_iso']}) for normalized conflict check",
-                details={"thought": thought, "canonical_event_slug": dl["canonical_event_slug"], "deadline_iso": dl["deadline_iso"]},
-                latency_ms=max(1, int((time.perf_counter() - t0) * 1000)),
-                budget_snapshot=budget,
+            bundle.deferred_commit_events.append(
+                {
+                    "event_type": "DEADLINE_STAGED",
+                    "stage": "VERIFY",
+                    "tier": tier,
+                    "tool_name": action,
+                    "artifact_id": art_id,
+                    "summary": f"Committed deadline {dl['event_name']} ({validated_iso}) with normalized conflict check",
+                    "details": {"thought": thought, "canonical_event_slug": dl["canonical_event_slug"], "deadline_iso": validated_iso},
+                    "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
+                }
             )
-            self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
             return None
 
         if action == "request_human_approval":
@@ -1648,26 +1727,36 @@ class PatrolRunner:
             state.completed_steps.add("enqueue_approval")
             state.observations.append({"tool": action, "approval_id": approval_id})
             budget_guard.record_tool_success()
-            ev = await audit.append(
-                event_type="APPROVAL_REQUESTED",
-                stage="REACT",
-                tier=tier,
-                tool_name=action,
-                artifact_id=art_id,
-                summary=f"Refused autonomous Tier-2 action; enqueued {approval_id} in Human Approval Gate",
-                details={"thought": thought, "approval_id": approval_id, "target_tool": args.tool_name},
-                latency_ms=max(1, int((time.perf_counter() - t0) * 1000)),
-                budget_snapshot=budget,
+            # Defer APPROVAL_REQUESTED until control_store.create_approval succeeds in _commit_bundle! (Audit #3)
+            bundle.deferred_commit_events.append(
+                {
+                    "event_type": "APPROVAL_REQUESTED",
+                    "stage": "REACT",
+                    "tier": tier,
+                    "tool_name": action,
+                    "artifact_id": art_id,
+                    "summary": f"Refused autonomous Tier-2 action; enqueued {approval_id} in Human Approval Gate",
+                    "details": {"thought": thought, "approval_id": approval_id, "target_tool": args.tool_name},
+                    "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
+                }
             )
-            self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
             return None
 
         raise ValueError(f"Unhandled tool action: {action!r}")
 
-    async def _commit_bundle(self, bundle: PendingCommitBundle) -> None:
-        """Flush ALL vault.db mutations in ONE single atomic SQLite transaction inside commit_mutex (Audit 1.5!)."""
+    async def _commit_bundle(
+        self,
+        bundle: PendingCommitBundle,
+        *,
+        run_id: str,
+        audit: AuditChain,
+        budget: BudgetSnapshot,
+    ) -> None:
+        """Flush ALL vault.db mutations in ONE atomic SQLite transaction inside commit_mutex,
+        then emit deferred commit-level audit events with final disambiguated citekeys! (Audit #3)"""
         async with self.kill_coordinator.commit_mutex:
             self.kill_coordinator.assert_alive()
+            final_citekey: str | None = None
             with db_session(self.settings.vault_db_path) as conn:
                 if bundle.artifact_row is not None:
                     a = bundle.artifact_row
@@ -1689,7 +1778,6 @@ class PatrolRunner:
                     )
                 if bundle.paper_row is not None:
                     p = dict(bundle.paper_row)
-                    # Disambiguate citekey atomically against existing vault rows (Audit 1.4!)
                     final_citekey = _disambiguate_citekey_on_conn(conn, str(p["citekey"]), str(p["paper_id"]))
                     p["citekey"] = final_citekey
                     p["markdown_path"] = f"papers/{final_citekey}.md"
@@ -1747,7 +1835,6 @@ class PatrolRunner:
                         ),
                     )
 
-                # Execute oracle status, zombie sweeps, and deadline resolution inside THE SAME SQLite transaction!
                 if bundle.paper_row is not None and bundle.paper_verdict is not None:
                     apply_oracle_retraction_status(
                         self.settings.vault_db_path,
@@ -1777,9 +1864,32 @@ class PatrolRunner:
                         conn=conn,
                     )
 
-            # Enqueue any approval-gate Tier-2 proposals in control.db (separate DB, never rolled back!)
             for appr in bundle.approvals:
                 self.control_store.create_approval(**appr)
 
-            # Deterministically regenerate derived vault files & prune any orphan papers/*.md
             regenerate_derived_files(self.settings, self.scrubber)
+
+            # Append commit-level audit events ONLY after SQLite + control.db + derived files succeeded! (Audit #3)
+            for item_ev in bundle.deferred_commit_events:
+                details = dict(item_ev.get("details") or {})
+                summary = str(item_ev.get("summary") or "")
+                meta_commit = item_ev.get("_paper_commit_meta")
+                if meta_commit is not None and final_citekey is not None:
+                    details["citekey"] = final_citekey
+                    summary = (
+                        f"Committed {final_citekey} ({meta_commit['claims_count']} verified claim(s), "
+                        f"{meta_commit['refs_count']} reference(s) indexed)"
+                    )
+                ev = await audit.append(
+                    event_type=str(item_ev["event_type"]),
+                    stage=item_ev["stage"],
+                    tier=item_ev.get("tier"),
+                    tool_name=item_ev.get("tool_name"),
+                    artifact_id=item_ev.get("artifact_id"),
+                    summary=summary,
+                    details=details,
+                    latency_ms=int(item_ev.get("latency_ms", 0)),
+                    budget_snapshot=budget,
+                )
+                self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
+            bundle.deferred_commit_events.clear()

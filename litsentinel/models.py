@@ -40,6 +40,7 @@ StrippedKind = Literal[
 class BudgetSnapshot(BaseModel):
     steps_used: int = 0
     steps_max: int = 200
+    llm_calls_max: int = 60
     tokens_used: int = 0
     tokens_max: int = 150_000
     cost_usd: float = 0.0

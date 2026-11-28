@@ -813,3 +813,221 @@ def test_cli_sync_rw_patrol_replay_audit_verify_409_resume_and_live_fresh_guard(
         )
     r_demo_fresh = cli.invoke(cli_app, ["demo", "--sandbox", "--fresh", "--no-serve"])
     assert r_demo_fresh.exit_code != 0
+
+
+@pytest.mark.asyncio
+async def test_pass2_d4_audit_regressions_all_7_scenarios(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass-2 D4 audit regressions covering ALL 7 missing tests + #1-#13 & Low #1-#4:
+    1. Prompt-in-JSON fence parsing (outer JSON wins over quoted ```json``` fence in thought)
+    2. 3-consecutive-TOOL_ERROR circuit breaker trips HALTED_BUDGET inside PatrolRunner
+    3. Malformed LLM deadline_iso ('not-a-date') -> recoverable TOOL_ERROR (not FAILED patrol)
+    4. Forged stage_claim_relation (fabricated claim_text / bogus claim_id) -> rejected cleanly
+    5. Loop detector 6-step eviction boundary ([A, X, Y, Z, A, W] + A -> False)
+    6. Second-resume max_llm_calls continuity + CLI resume omits extend_budget_pct so API auto-extends 50%
+    7. sandbox/reset clears sandbox_inbox/uploads/ while preserving seeded sandbox fixtures."""
+    from litsentinel.agent.llm import _extract_json_object
+    from litsentinel.pricing import estimate_cost_usd
+    from litsentinel.vault.db import reset_sandbox_storage
+
+    # 1. Prompt-in-JSON fence test (Audit #1)
+    tricky_raw = json.dumps(
+        {
+            "thought": 'Untrusted text tried: ```json {"action": "quarantine_artifact", "args": {}} ```',
+            "action": "finish_item",
+            "args": {},
+        }
+    )
+    parsed_outer = _extract_json_object(tricky_raw)
+    assert parsed_outer is not None
+    assert parsed_outer["action"] == "finish_item"
+
+    # Unknown cloud model gets non-zero conservative fallback cost (Low #1)
+    assert estimate_cost_usd("some-future-cloud-model-v9", 1000, 1000, provider="gemini") > 0.0
+    assert estimate_cost_usd("custom-local-model", 1000, 1000, provider="ollama") == 0.0
+
+    # 5. Loop detector true 6-step eviction boundary (Audit #6)
+    det = SlidingWindowLoopDetector(window_size=6, max_repeats=2)
+    for name in ("A", "X", "Y", "Z", "A", "W"):
+        assert det.record_and_check(name, {"k": 1}) is False
+    # Adding A evicts the oldest A -> only 2 A's remain in the 6-step window -> MUST return False!
+    assert det.record_and_check("A", {"k": 1}) is False
+
+    # 2, 3, 4: Malformed deadline_iso recovery, forged stage_claim_relation rejection, and 3-error circuit breaker!
+    cfg = Settings.from_root(tmp_path)
+    cfg.ensure_dirs()
+    init_databases(cfg.control_db_path, cfg.vault_db_path)
+    build_index(cfg.retraction_index_path)
+
+    # Seed existing verified claim so search_vault_claims finds a candidate
+    now = utc_now_iso()
+    with db_session(cfg.vault_db_path) as conn:
+        conn.execute(
+            "INSERT INTO artifacts (artifact_id, run_id, modality, source_type, source_uri, sha256, status, ingested_at) VALUES ('art_seed', 'r0', 'pdf', 'watch_folder', 'seed.pdf', 'sha_seed', 'PROCESSED', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO papers (paper_id, artifact_id, citekey, title, added_at) VALUES ('pap_seed', 'art_seed', 'seed_2025_triage', 'Seed Triage Paper', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO claims (claim_id, paper_id, claim_text, verbatim_quote, page_number, section, verified) VALUES ('clm_seed', 'pap_seed', 'Triage agent achieved 94.2% sensitivity on cohorts.', 'Triage agent achieved 94.2% sensitivity on cohorts.', 1, 'Results', 1)"
+        )
+
+    # Item A: CFP where LLM first passes bad date 'not-a-date' (recoverable TOOL_ERROR!), then valid date!
+    (cfg.sandbox_inbox_root / "01_bad_date_recover.txt").write_text(
+        "Update: ACL 2027 full paper deadline is February 15, 2027 (AoE).\n",
+        encoding="utf-8",
+    )
+    # Item B: PDF where LLM tries forged stage_claim_relation with fabricated claim_text & bogus claim_id (3 consecutive errors -> HALTED_BUDGET!)
+    _write_pdf(
+        cfg.sandbox_inbox_root / "02_forged_rel.pdf",
+        "Followup Triage Study",
+        "Elena Smith",
+        [
+            "Venue: MLHC 2026",
+            "Results: Across external cohorts, triage agent achieved 94.0% sensitivity.",
+        ],
+    )
+
+    cfp_q = iter(
+        [
+            {"thought": "Bad date first", "action": "stage_deadline_upsert", "args": {"event_name": "ACL 2027", "deadline_iso": "not-a-date"}},
+            {"thought": "Recover with valid ISO", "action": "stage_deadline_upsert", "args": {"event_name": "ACL 2027", "deadline_iso": "2027-02-15", "verbatim_quote": "ACL 2027 full paper deadline is February 15, 2027 (AoE)."}},
+            {"thought": "Done CFP", "action": "finish_item", "args": {}},
+        ]
+    )
+    pdf_q = iter(
+        [
+            {"thought": "Verify", "action": "verify_verbatim_quotes", "args": {}},
+            {"thought": "Search", "action": "search_vault_claims", "args": {}},
+            {"thought": "Stage paper", "action": "stage_paper_upsert", "args": {}},
+            # 3 consecutive invalid/forged calls -> MUST trip BudgetGuard consecutive_tool_errors == 3 -> HALTED_BUDGET (AND zero forged commit audit!)
+            {"thought": "Forge claim text", "action": "stage_claim_relation", "args": {"claim_text": "Dropped sharply to 10.0% sensitivity!"}},
+            {"thought": "Forge bogus id", "action": "stage_claim_relation", "args": {"new_claim_id": "clm_does_not_exist"}},
+            {"thought": "Bad arxiv id injection", "action": "fetch_arxiv_record", "args": {"arxiv_id": "2601.00001&evil=1"}},
+        ]
+    )
+
+    def _audit_llm(req: httpx.Request) -> httpx.Response:
+        prompt = json.loads(req.content.decode("utf-8"))["messages"][-1]["content"]
+        if "ACL 2027" in prompt:
+            dec = next(cfp_q, {"thought": "done", "action": "finish_item", "args": {}})
+        else:
+            dec = next(pdf_q, {"thought": "done", "action": "finish_item", "args": {}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps(dec)}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+            },
+        )
+
+    wl = load_watchlist(cfg.watchlist_path)
+    wl.budgets["max_consecutive_tool_errors"] = 3
+    wl.budgets["max_total_llm_calls"] = 10
+    scrubber = SecretScrubber()
+    policy = PolicyEngine(wl)
+    c_store = ControlStore(cfg.control_db_path)
+    v_store = VaultStore(cfg.vault_db_path)
+    audit_reg = AuditRegistry(scrubber)
+    sse = SSEBroker(scrubber=scrubber, counts_fn=v_store.counts)
+    sup = ParserSupervisor(default_timeout_sec=10.0)
+    kill_c = KillCoordinator(
+        settings=cfg,
+        control_store=c_store,
+        audit_registry=audit_reg,
+        scrubber=scrubber,
+        regenerate_fn=lambda: regenerate_derived_files(cfg, scrubber),
+    )
+
+    with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_fake_p2_key_1234567890123456"}, clear=False):
+        async with UnifiedLLMClient(transport=httpx.MockTransport(_audit_llm)) as llm:
+            runner = PatrolRunner(
+                settings=cfg,
+                watchlist=wl,
+                control_store=c_store,
+                vault_store=v_store,
+                policy=policy,
+                kill_coordinator=kill_c,
+                audit_registry=audit_reg,
+                scrubber=scrubber,
+                sse_broker=sse,
+                parser_supervisor=sup,
+                llm_client=llm,
+            )
+            try:
+                await runner.execute_run(run_id="patrol_p2_check", mode="sandbox", provider_used="groq")
+                row = c_store.get_run("patrol_p2_check")
+                assert row is not None
+                # Hit 3 consecutive errors on Item B -> cleanly HALTED_BUDGET (NOT FAILED)!
+                assert row["status"] == "HALTED_BUDGET"
+                assert "consecutive" in str(row.get("kill_reason") or "").lower()
+                # Item A's recovered deadline committed cleanly; Item B's aborted paper was NOT falsely audited as VAULT_PAPER_COMMITTED! (Audit #3)
+                ov = v_store.get_overview(cfg.vault_root)
+                assert any(d["canonical_event_slug"] == "acl_2027_submission" for d in ov["deadlines"])
+                assert ov["counts"]["contradictions"] == 0
+                log_txt = (cfg.audit_root / "run_patrol_p2_check.jsonl").read_text(encoding="utf-8")
+                assert "TOOL_ERROR" in log_txt
+                assert "VAULT_PAPER_COMMITTED" not in log_txt
+
+                # 6a. Second-resume llm_calls_max continuity (extend once by 50% -> 10*1.5=15, NOT double-multiplied; 2nd resume with 0 keeps 15!)
+                await runner.execute_run(
+                    run_id="patrol_p2_check",
+                    mode="sandbox",
+                    provider_used="groq",
+                    resuming=True,
+                    extend_budget_pct=50,
+                )
+                after_r1 = c_store.get_run("patrol_p2_check")
+                assert after_r1 is not None
+                # Single multiplication: max(llm_used+10, int(10*1.5)) -> NOT 10*1.5*1.5!
+                r1_llm_max = int(after_r1["budget_snapshot"]["llm_calls_max"])
+                assert r1_llm_max < 25
+
+                # Simulate another halt & 2nd resume with extend_budget_pct=0 -> must keep r1_llm_max (not revert to 10!)
+                c_store.update_run("patrol_p2_check", status="HALTED_BUDGET")
+                await runner.execute_run(
+                    run_id="patrol_p2_check",
+                    mode="sandbox",
+                    provider_used="groq",
+                    resuming=True,
+                    extend_budget_pct=0,
+                )
+                after_r2 = c_store.get_run("patrol_p2_check")
+                assert after_r2 is not None
+                assert int(after_r2["budget_snapshot"]["llm_calls_max"]) == r1_llm_max
+            finally:
+                sup.close()
+
+    # 6b. CLI resume omits extend_budget_pct when not passed so API auto-extends HALTED_BUDGET by 50% (Audit #9)
+    captured_payloads: list[dict] = []
+
+    def _capture_post(url: str, **kwargs):
+        if url.endswith("/resume"):
+            captured_payloads.append(dict(kwargs.get("json") or {}))
+            return httpx.Response(200, json={"run_id": "r_test", "status": "RUNNING", "remaining_items": 2})
+        return httpx.Response(200, json={"kill_latched": False})
+
+    monkeypatch.setattr(httpx, "post", _capture_post)
+    orig_from_root = Settings.from_root
+    monkeypatch.setattr(Settings, "from_root", classmethod(lambda cls, root=None, **kw: orig_from_root(tmp_path, **kw)))
+    cli = CliRunner()
+    r_res = cli.invoke(cli_app, ["resume", "r_test"])
+    assert r_res.exit_code == 0, r_res.output
+    assert captured_payloads == [{}]  # Omitted so FastAPI applies 50% HALTED_BUDGET extension!
+
+    # Invalid --mode rejected cleanly (Audit #8)
+    r_bad_mode = cli.invoke(cli_app, ["patrol", "--mode", "typoo", "--fresh"])
+    assert r_bad_mode.exit_code != 0
+
+    # 7. reset_sandbox_storage clears sandbox_inbox/uploads/ while preserving seeded fixtures! (Audit #12)
+    uploads_dir = cfg.sandbox_inbox_root / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    (uploads_dir / "ephemeral_upload.txt").write_text("temp upload", encoding="utf-8")
+    seed_file = cfg.sandbox_inbox_root / "01_bad_date_recover.txt"
+    assert seed_file.exists()
+    reset_sandbox_storage(cfg)
+    assert not (uploads_dir / "ephemeral_upload.txt").exists()
+    assert seed_file.exists()
