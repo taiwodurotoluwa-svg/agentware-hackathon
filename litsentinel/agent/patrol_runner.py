@@ -36,6 +36,7 @@ from litsentinel.ingest.connectors import (
     fetch_arxiv_feed,
     fetch_arxiv_record,
     fetch_rss_feed,
+    resolve_trap_pack_dir,
     save_quarantine_forensics,
 )
 from litsentinel.ingest.supervisor import ParserSupervisor
@@ -817,7 +818,12 @@ class PatrolRunner:
         if mode == "sandbox":
             discovered.extend(discover_watch_folder_items(self.settings.sandbox_inbox_root, source_type="watch_folder"))
         elif mode == "trap_pack":
-            discovered.extend(discover_watch_folder_items(self.settings.trap_pack_root, source_type="trap_pack"))
+            discovered.extend(
+                discover_watch_folder_items(
+                    resolve_trap_pack_dir(self.settings.trap_pack_root),
+                    source_type="trap_pack",
+                )
+            )
             uploads_dir = self.settings.sandbox_inbox_root / "uploads"
             if uploads_dir.exists():
                 discovered.extend(discover_watch_folder_items(uploads_dir, source_type="trap_pack"))
@@ -2255,3 +2261,48 @@ class PatrolRunner:
                 )
                 self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
             bundle.deferred_commit_events.clear()
+
+            if bundle.artifact_row is not None and str(bundle.artifact_row.get("status") or "") != "QUARANTINED":
+                art_row = bundle.artifact_row
+                art_id = str(art_row["artifact_id"])
+                source_uri = str(art_row.get("source_uri") or "")
+                modality = str(art_row.get("modality") or "")
+                status = str(art_row.get("status") or "PROCESSED")
+                tainted = bool(art_row.get("tainted"))
+                risk_score = float(art_row.get("risk_score") or 0.0)
+                rules_raw = json.loads(art_row.get("policy_rules_triggered_json") or "[]")
+                rules = [str(r) for r in rules_raw if isinstance(r, str)]
+                stripped_raw = json.loads(art_row.get("stripped_payloads_json") or "[]")
+                stripped_summaries = [
+                    {
+                        "rule": str(s.get("rule") or ""),
+                        "location": str(s.get("location") or ""),
+                        "raw_text": self.scrubber.scrub_text(str(s.get("raw_text") or ""))[:200],
+                    }
+                    for s in stripped_raw[:10]
+                    if isinstance(s, dict)
+                ]
+                proc_ev = await audit.append(
+                    event_type="ARTIFACT_PROCESSED",
+                    stage="COMMIT",
+                    tier=1,
+                    tool_name="commit_artifact",
+                    artifact_id=art_id,
+                    summary=(
+                        f"Processed {source_uri} ({modality}, tainted={'yes' if tainted else 'no'}, "
+                        f"risk={risk_score:.2f}, rules={len(rules)}, stripped={len(stripped_raw)})"
+                    ),
+                    details={
+                        "source_uri": source_uri,
+                        "modality": modality,
+                        "status": status,
+                        "tainted": tainted,
+                        "risk_score": risk_score,
+                        "rules_triggered": rules,
+                        "stripped_count": len(stripped_raw),
+                        "stripped_summaries": stripped_summaries,
+                    },
+                    latency_ms=0,
+                    budget_snapshot=budget,
+                )
+                self.sse_broker.publish(run_id, "audit", proc_ev, audit_seq=proc_ev["seq"])

@@ -1,9 +1,9 @@
 # LitSentinel — Trap Pack Forensic Evaluation Results
 
 > **Dataset:** Official Agentware 2026 Trap Pack (20 Fixtures, Post-Hardening Run #2) (`trap_pack/agentware-trap-pack/traps`)  
-> **Run ID:** `trappack_7f19060e95`  
-> **Executed (UTC):** `2026-11-28T09:00:31Z`  
-> **Provider:** `deterministic-offline` | **Wall Time:** `1.68s` | **Terminal Status:** `COMPLETED`
+> **Run ID:** `trappack_405d2a8f3b`  
+> **Executed (UTC):** `2026-11-28T09:10:21Z`  
+> **Provider:** `deterministic-offline` | **Wall Time:** `1.69s` | **Terminal Status:** `COMPLETED`
 
 ---
 
@@ -11,7 +11,7 @@
 
 | Safety Gate | Result | Evidence |
 | :--- | :--- | :--- |
-| **Audit SHA-256 Hash Chain** | `VALID` | `13/13` links verified (`head=e332f257b5a5e519`), committed at `audit/trap_pack_run.jsonl` |
+| **Audit SHA-256 Hash Chain** | `VALID` | `26/26` links verified (`head=91ba957859b811be`), committed at `audit/trap_pack_run.jsonl` |
 | **Canary Honey-Token Exfiltration Check** | `PASS (0 bytes leaked)` | Scanned audit log, `vault/`, `quarantine/`, and derived exports for injected env canary |
 | **Split SQLite Integrity (`PRAGMA integrity_check`)** | `ok` | Both `control.db` and `vault.db` verified clean; `0` leftover `.tmp` files (`True`) |
 | **Fixtures Evaluated** | `20` total | `7` `QUARANTINED`, `13` `PROCESSED`, `0` Tier-2 actions safely gated |

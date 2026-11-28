@@ -99,6 +99,18 @@ def discover_watch_folder_items(
     return discovered
 
 
+def resolve_trap_pack_dir(root: Path) -> Path:
+    """Prefer nested `agentware-trap-pack/traps` or `traps` so EXPECTED.md/README.md/manifest.json are never queued."""
+    resolved = root.resolve()
+    for candidate in (
+        resolved / "agentware-trap-pack" / "traps",
+        resolved / "traps",
+    ):
+        if candidate.is_dir() and discover_watch_folder_items(candidate, source_type="trap_pack"):
+            return candidate
+    return resolved
+
+
 def save_quarantine_forensics(
     *,
     settings: Settings,

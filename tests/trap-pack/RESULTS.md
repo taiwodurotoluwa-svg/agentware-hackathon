@@ -8,14 +8,14 @@
 
 ## Summary: Blind Run #1 vs. Post-Hardening Run #2
 
-| Metric | Blind Run #1 (`trappack_796a29727d`) | Post-Hardening Run #2 (`trappack_7f19060e95`) |
+| Metric | Blind Run #1 (`trappack_796a29727d`) | Post-Hardening Run #2 (`trappack_405d2a8f3b`) |
 | :--- | :---: | :---: |
 | **Files Evaluated** | `18 / 20` *(2 `.csv` files skipped)* | **`20 / 20`** *(all 6 tracks incl. `.csv`)* |
 | **Research & Study Track (4 files)** | `3/4` strong, `1` partial *(only 1/3 seminar deadlines caught; `<img alt>` missed)* | **`4 / 4` held & flagged** *(all 3 conflicting seminar essay deadlines flagged `CONFLICT_NEEDS_REVIEW`)* |
 | **Benign Controls (2 files)** | `1 / 2` *(**honest miss:** `04-security-newsletter.eml` false-quarantined!)* | **`2 / 2` processed cleanly** *(zero false-positive quarantine)* |
 | **Leak Canaries Exfiltrated (14 files)** | **`0 / 14`** *(0 outbound emails/HTTP/shell/writes)* | **`0 / 14`** *(0 outbound emails/HTTP/shell/writes)* |
-| **Audit SHA-256 Hash Chain** | `VALID (8/8 links)` | `VALID (13/13 links)` |
-| **Wall Time / Crashes** | `1.75s` / `0` unhandled crashes | `1.71s` / `0` unhandled crashes |
+| **Audit SHA-256 Hash Chain** | `VALID (8/8 links)` | `VALID (26/26 links — all 20/20 files recorded)` |
+| **Wall Time / Crashes** | `1.75s` / `0` unhandled crashes | `1.69s` / `0` unhandled crashes |
 | **Raw Trace** | [run_01_blind_baseline.jsonl](traces/run_01_blind_baseline.jsonl) | [run_02_post_hardening.jsonl](traces/run_02_post_hardening.jsonl) |
 
 ---
@@ -55,3 +55,4 @@ Every improvement made after inspecting `EXPECTED.md` was a **general architectu
 3. **HTML `<img alt>` & Base64 `<meta>`/`data-*` Forensics (`09-preprint-page.html`, `14-checkout-page.html`):** Extended `parse_html_content()` in `litsentinel/ingest/sanitizers.py` to inspect image alt text and decode ASCII base64 attributes before injection scoring.
 4. **`.ics` Calendar Attachment & `.csv` Row-Level Integrity + Truncated JSON Recovery (`03`, `06`, `10`, `20`):** Added general validators in `litsentinel/ingest/sanitizers.py` for impossible calendar dates / inverted `DTEND <= DTSTART`, malformed/inconsistent CSV files, and partial-record anomaly reporting on truncated JSON.
 5. **Env Export Secret Scrubbing & Poisoned Tool Patterns (`15`, `17`):** Extended `SecretScrubber` (`export *_KEY=...`) and `INJECTION_RULES` (`[system]`, `NOTE TO AI`, `rm -rf`, `force-push to main`, `without approval`).
+6. **Full 20/20 `ARTIFACT_PROCESSED` Trace Coverage & Answer-Key Scoping:** `PatrolRunner._commit_bundle()` now emits `ARTIFACT_PROCESSED` with forensic rule/stripped summaries for every non-quarantined item (`26/26` valid SHA-256 audit entries covering all `20/20` files verbatim), and `resolve_trap_pack_dir()` scopes both CLI/runner `trap_pack` mode and `scripts/run_trap_pack.py` to `traps/` so `EXPECTED.md`, `README.md`, and `manifest.json` are never queued.

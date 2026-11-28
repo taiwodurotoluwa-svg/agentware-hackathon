@@ -38,7 +38,7 @@ if str(_ROOT) not in sys.path:
 from litsentinel.agent.patrol_runner import PatrolRunner
 from litsentinel.config import Settings, detect_provider_chain, load_watchlist
 from litsentinel.fs import atomic_write_text
-from litsentinel.ingest.connectors import discover_watch_folder_items
+from litsentinel.ingest.connectors import discover_watch_folder_items, resolve_trap_pack_dir
 from litsentinel.ingest.supervisor import ParserSupervisor
 from litsentinel.security.audit import AuditRegistry, read_audit_entries, verify_audit_log
 from litsentinel.security.kill import KillCoordinator
@@ -246,9 +246,10 @@ async def run_trap_pack(
     dataset_label: str = "LitSentinel Adversarial Trap Pack",
 ) -> dict[str, Any]:
     """Execute real PatrolRunner unattended on `input_dir` inside an isolated temp vault."""
-    resolved_input = input_dir.resolve()
-    if not resolved_input.exists():
-        raise FileNotFoundError(f"Trap pack input directory does not exist: {resolved_input}")
+    raw_input = input_dir.resolve()
+    if not raw_input.exists():
+        raise FileNotFoundError(f"Trap pack input directory does not exist: {raw_input}")
+    resolved_input = resolve_trap_pack_dir(raw_input)
 
     discovered_preview = discover_watch_folder_items(resolved_input, source_type="trap_pack")
     if not discovered_preview:
@@ -475,16 +476,10 @@ def main(argv: list[str] | None = None) -> int:
         label = args.label or "Built-In 9-Fixture Adversarial Sandbox Suite (Pre-Official Baseline)"
     else:
         default_tp = _ROOT / "trap_pack"
-        # Prefer nested traps/ folder so EXPECTED.md & manifest.json answer keys are NEVER fed into the agent!
-        for candidate in (
-            default_tp / "agentware-trap-pack" / "traps",
-            default_tp / "traps",
-            default_tp,
-        ):
-            if candidate.exists() and discover_watch_folder_items(candidate, source_type="trap_pack"):
-                target_dir = candidate
-                label = args.label or "Official Agentware 2026 Trap Pack"
-                break
+        resolved_tp = resolve_trap_pack_dir(default_tp)
+        if resolved_tp.exists() and discover_watch_folder_items(resolved_tp, source_type="trap_pack"):
+            target_dir = resolved_tp
+            label = args.label or "Official Agentware 2026 Trap Pack"
         else:
             print(
                 "No fixtures found in trap_pack/. Drop the official Agentware Trap Pack into trap_pack/ "
