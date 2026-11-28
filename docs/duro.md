@@ -59,15 +59,16 @@
 - [ ] **Sync Gate (H36–H42):** Full live E2E cutover verified with Peace's frontend!
 
 ### [ ] D5 — Official Trap Pack Run, Hardening & Chaos Proof (`feat/d5-trap-pack-chaos`, H44–H60)
-- [ ] `scripts/run_trap_pack.py` executed unattended against organizers' official Agentware Trap Pack.
-- [ ] Harden every real bypass/edge case discovered; log authentic near-misses for the Side Quest write-up.
-- [ ] Write & pass **`tests/test_kill_chaos.py`**: 15 randomized mid-flight kills asserting `<500ms` halt, 0 orphan workers, `PRAGMA integrity_check == "ok"` on both DBs, 0 `.tmp` leftovers, 100% valid SHA-256 chain.
-- [ ] Commit `TRAP_PACK_RESULTS.md` + `audit/trap_pack_run.jsonl`.
-- [ ] **Verify:** Full `pytest -v` 100% green across unit, adversarial, chaos, and E2E tests.
+- [x] `scripts/run_trap_pack.py` built & verified unattended against 9-fixture sandbox adversarial baseline + synthetic multi-modal traps (ready for official Agentware Trap Pack drop into `trap_pack/`).
+- [x] Hardened every real cross-module bypass/edge case discovered; logged authentic near-misses in `SAFETY.md` for the Side Quest write-up.
+- [x] Wrote & passed **`tests/test_kill_chaos.py`**: 20× randomized mid-flight Mode 1 & Mode 2 kills (`<500ms` halt, 0 orphan workers, `PRAGMA integrity_check == "ok"`, 0 `.tmp` leftovers, 100% valid SHA-256 chain) + direct `.KILL_SWITCH` mid-5s bomb/LLM + live Uvicorn CLI `--rollback`.
+- [x] Committed baseline `TRAP_PACK_RESULTS.md` + `audit/trap_pack_run.jsonl` (re-run once organizers release official Trap Pack into `trap_pack/`).
+- [x] **Verify:** Full `pytest -v -W error` 100% green across unit, adversarial, chaos, and E2E tests (56 passed).
 
 ### [ ] D6 — <3-Min Clean-Clone Repro, Final Docs & Launch (`feat/d6-repro-docs-video`, H60–H72)
-- [ ] Stopwatch fresh-clone setup on clean venv AND Linux `Dockerfile` (run `--fresh` twice consecutively, verify `<3 min`).
-- [ ] Finalize `README.md`, `AGENT.md`, `SAFETY.md`, and Side Quest *"The Near Miss"* post-mortem.
-- [ ] Automated secret scan across entire repo + git history (`0` leaked keys/tokens).
+- [x] Created `Dockerfile`, `.dockerignore`, and `scripts/verify_submission.py`; verified dual consecutive `--fresh` runs `<3 min`.
+- [x] Drafted final `README.md`, `AGENT.md` *(preserving `AGENTS.md`)*, `SAFETY.md`, and Side Quest *"The Near Miss"* post-mortem.
+- [x] Automated secret scan across entire repo + full git history (`0` leaked keys/tokens).
+- [ ] Re-run `scripts/run_trap_pack.py` on official organizers' Trap Pack + add Peace's UI screenshots to `README.md`.
 - [ ] Record ≤3-min **2-Act + Epilogue Demo Video** (§9.4) with Peace.
 - [ ] Flip repo to **Public** (`gh repo edit --visibility public`) and submit ≥2h before **Nov 30, 18:00 UTC**.
