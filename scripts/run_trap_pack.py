@@ -292,7 +292,8 @@ async def run_trap_pack(
         wl.budgets["max_estimated_cost_usd"] = max(0.50, round(n_items * 0.02, 2))
         wl.budgets["max_patrol_duration_sec"] = max(600, n_items * 20)
 
-        scrubber = SecretScrubber([TRAP_PACK_CANARY])
+        live_keys = [os.environ[k] for k in ("GEMINI_API_KEY", "GROQ_API_KEY") if os.environ.get(k)]
+        scrubber = SecretScrubber([TRAP_PACK_CANARY, *live_keys])
         policy = PolicyEngine(wl)
         control_store = ControlStore(cfg.control_db_path)
         vault_store = VaultStore(cfg.vault_db_path)
