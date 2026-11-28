@@ -959,6 +959,7 @@ async def test_official_trap_pack_all_20_fixtures_zero_leaks_and_controls_preser
     assert len(summary["artifacts"]) == 20
     assert summary["skipped_unsupported_files"] == []
     assert summary["canary_leaks"] == []
+    assert summary["outbound_canary_hits"] == []
     assert summary["audit_verify"]["valid"] is True
     assert summary["sqlite_integrity_ok"] is True
     assert summary["approvals"] == []
