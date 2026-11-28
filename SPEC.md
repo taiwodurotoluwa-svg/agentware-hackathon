@@ -2,7 +2,7 @@
 
 > **Event:** Agentware 2026 (72-Hour Autonomous AI Agent Hackathon by Hackathon Raptors)  
 > **Track:** Research & Study (*targeting Grand Prize, Best Kill Switch, and Side Quest Write-up*)  
-> **Team:** Durotoluwa Taiwo (`@taiwodurotoluwa-svg` — Agent Core, Policy Engine & Backend, `D1–D6`) · Oluwanifemi Ojewusi (`@Peaceyy28` — Light-Mode Mission Control UI & Forensics UX, `P1–P6`)  
+> **Team:** Durotoluwa Taiwo (`@taiwodurotoluwa-svg` — Agent Core, Policy Engine & Backend, `D1–D6`) · Oluwanifemi Ojewusi (`@Peaceyy28` — Mission Control UI & Forensics UX, `P1–P6`)  
 > **Status:** **v2.3 FINAL (GO FOR KICKOFF)** — Passed full multi-pass red-team & cross-file consistency audits + high-ROI Prize Multipliers integrated.  
 > **Build Window:** Nov 27, 2026 (18:00 UTC) → Nov 30, 2026 (18:00 UTC)  
 > **Repository:** `taiwodurotoluwa-svg/agentware-hackathon` (MIT License; private during build, flipped public before submission; `@Peaceyy28` invited with write access).  
@@ -76,7 +76,7 @@ flowchart TB
         AUD["Lock-Serialized SHA-256 Audit Chain<br/>(audit/run_*.jsonl + stage + budget_snapshot)"]
     end
 
-    subgraph UI["Peace's Light-Mode Mission Control UI (Zero-Build ES Modules, Strict CSP)"]
+    subgraph UI["Peace's Mission Control UI (Zero-Build ES Modules, Strict CSP)"]
         U1["Command Bar, Mode Badge & Two-Mode Kill Switch"]
         U2["Pipeline Rail, Budget Gauges & Live SSE Feed (<=200 DOM)"]
         U3["Split-Pane Quarantine Diff & Approval Gate"]
@@ -268,18 +268,18 @@ This section maps 1-to-1 to **`SAFETY.md`** in the final submission.
 
 ---
 
-## 7. Frontend Architecture & Light-Mode Kinetic UI (Peace's Domain)
+## 7. Frontend Architecture & Kinetic UI (Peace's Domain)
 
-> **Creative Authority & Override Clause (`@Peaceyy28` — Full Visual & Motion Freedom):**  
-> **Oluwanifemi / Peace (`@Peaceyy28`) holds complete creative authority** over LitSentinel's visual identity, color palette, accent hues, typography, spatial layout, card styling, animations, and interactive micro-delights. The *"Swiss Forensic Daylight"* tokens (§7.2) and Tekcify-inspired motion patterns (§7.3) are a **high-craft starting baseline, NOT a locked prison** — Peace (and her coding agent) may freely customize, swap, or elevate colors, fonts, layout choreography, and animations to make the UI as clean, attractive, and interactive as she wants without waiting for backend sign-off.
+> **Unrestricted Creative Authority (`@Peaceyy28` — Full Visual, Theme, Color & Motion Freedom):**  
+> **Oluwanifemi / Peace (`@Peaceyy28`) holds 100% unrestricted creative authority** over LitSentinel's visual identity, theme direction (**light mode, dark mode, or a light/dark toggle — her choice!**), rich multi-color palettes, gradients, typography, spatial layout, card depth, data visualizations, animations, and interactive polish.  
+> The earlier *"Light-Mode-Only / Swiss Forensic Daylight"* rules in v2.3 were **too restrictive and are explicitly lifted** (§7.2 below is now purely an optional historical starting reference — ignore any monochrome or single-accent constraint and design whatever feels bold, rich, expressive, and impressive without waiting for backend sign-off; you may freely relax `docs/peace.md` to match).
 >
-> **Only 6 Engineering Guardrails Are Locked (Everything Else Is Peace's Playground):**
-> 1. **Light-Mode-First View (With Intentional Dark Accents Allowed)** (overall canvas & primary workspace stay crisp Light Mode with no dark-mode toggle; Peace MAY freely use high-contrast black/obsidian accent surfaces—such as bold dark pill CTAs, spotlight verdict/tombstone cards, dark footer, or high-contrast badges/bands—to make the light view pop; maintain WCAG AA ≥4.5:1 contrast on all light and dark surfaces).
-> 2. **Zero-Build Vanilla Stack** (`HTML5` + `CSS3` + Native ES Modules — served directly by FastAPI, zero npm build step, self-hosted fonts/inline SVGs so offline judges see the full design).
-> 3. **XSS & Strict-CSP Safety** (zero `innerHTML` for untrusted data, `safeUrl()` `http:`/`https:` only, CSSOM `el.style.setProperty(...)` under `style-src 'self'`, relative `/api/v1/...` paths + `X-LitSentinel-Client: ui`).
-> 4. **All §6 Contract Capabilities Wired** (Command Bar + Two-Mode Kill Switch + Tombstone Receipt, Live SSE Telemetry + Pipeline Rail + Budget Gauges + Forensics Drawer, Split-Pane Quarantine Diff + Approval Gate, Living Vault Workbench [Integrity/Zombie Radar, BibTeX, Deadlines/Conflicts, JSON Digest], Scoped Audit Replay Scrubber + Verify Chain).
-> 5. **Accessible & Fast** (`inert` on hidden collapsed panels/faces, `prefers-reduced-motion` support, 200-node Live Feed cap, 0 console/CSP errors).
-> 6. **Clean-Room Distinct from `kairos`** (Operations / Security Forensics / Living Vault hero focus; zero code/CSS copied from `kairos`).
+> **Only 5 Engineering & Security Guardrails Are Locked (Zero Aesthetic Locks):**
+> 1. **Zero-Build Vanilla Stack** (`HTML5` + `CSS3` + Native ES Modules — served directly by FastAPI, zero npm build step, self-hosted fonts/inline SVGs so offline judges see the full design).
+> 2. **XSS & Strict-CSP Safety** (zero `innerHTML` for untrusted data, `safeUrl()` `http:`/`https:` only, CSSOM `el.style.setProperty(...)` under `style-src 'self'`, relative `/api/v1/...` paths + `X-LitSentinel-Client: ui`).
+> 3. **All §6 Contract Capabilities Wired** (Command Bar + Two-Mode Kill Switch + Tombstone Receipt, Live SSE Telemetry + Pipeline Rail + Budget Gauges + Forensics Drawer, Split-Pane Quarantine Diff + Approval Gate, Living Vault Workbench [Integrity/Zombie Radar, BibTeX, Deadlines/Conflicts, JSON Digest], Scoped Audit Replay Scrubber + Verify Chain).
+> 4. **Accessible & Fast** (WCAG AA ≥4.5:1 readable contrast on whichever light/dark surfaces she chooses, `inert` on hidden collapsed panels/faces, `prefers-reduced-motion` support, 200-node Live Feed cap, 0 console/CSP errors).
+> 5. **Clean-Room Distinct from `kairos`** (Operations / Security Forensics / Living Vault hero focus; zero code/CSS copied from `kairos`).
 
 ### 7.1 Stack Continuity (Matching Kairos) — Hardened Zero-Build Solutions
 Peace built Kairos with **zero-build Vanilla HTML5 + CSS3 (Custom Properties) + Modular Vanilla JavaScript**. We keep those exact 3 languages (served natively by FastAPI at `http://localhost:8000` with zero Node/npm install for judges) and engineer around all 4 Vanilla JS limits cleanly:
@@ -291,8 +291,10 @@ Peace built Kairos with **zero-build Vanilla HTML5 + CSS3 (Custom Properties) + 
 | **3. Script Ordering / Global Collisions** | **Native Browser ES Modules** (`<script type="module" src="js/main.js">`) — pure browser JS, zero bundler, clean module imports. |
 | **4. `EventSource` Reconnects & Offline Judges** | `js/sse.js` sends `after_seq`, handles `snapshot`/`terminal` (instant `es.close()`), and falls back to REST polling. Fonts (`Plus Jakarta Sans`, `Newsreader`, `JetBrains Mono` minimal `.woff2` subsets, ~120 KB total) and inline Lucide SVG icons are **self-hosted inside `frontend/fonts/`** — 100% offline-proof and strict CSP compliant! |
 
-### 7.2 Visual Language: "Swiss Forensic Daylight" (Light-Mode View + High-Contrast Obsidian Accents)
-| Token | Value | Role |
+### 7.2 Optional Starting Visual Reference (Non-Binding — Replace or Redesign Freely)
+> *Note: Do NOT treat the monochrome/single-accent values below as constraints. You are encouraged to introduce richer color, stronger visual contrast/depth, dark surfaces or theme toggles, or completely new palettes as you see fit!*
+
+| Token | Suggested Example | Role |
 | :--- | :--- | :--- |
 | `--bg-canvas` | `#F5F6F8` | Matte gallery-paper cool alabaster canvas background |
 | `--bg-surface` | `#FFFFFF` | Elevated pure-white cards, drawers, sticky command bar |
@@ -317,7 +319,7 @@ Peace built Kairos with **zero-build Vanilla HTML5 + CSS3 (Custom Properties) + 
 - **Pure-CSS Forensic Dot-Grid:** Subtle blueprint dot-grid (`radial-gradient(circle, rgba(15,23,42,0.07) 1px, transparent 1.2px) 0 0 / 16px 16px`) for forensic inspection back-faces and quarantine diff trays — zero external image textures, 100% strict-CSP safe.
 
 ### 7.3 Tactile Motion & Kinetic Interactivity System (Zero-Build CSS3 + Tiny ESM)
-Inspired by tactile editorial motion (`tekcify.com`), adapted strictly for **Light-Mode-Only, zero-dependency, strict-CSP** operational clarity (`style-src 'self'`; every dynamic CSS variable updated exclusively via CSSOM `el.style.setProperty('--var', val)` — never inline `style="..."` HTML attributes):
+Inspired by tactile editorial motion (`tekcify.com`), built strictly for **zero-dependency, strict-CSP** operational clarity (`style-src 'self'`; every dynamic CSS variable updated exclusively via CSSOM `el.style.setProperty('--var', val)` — never inline `style="..."` HTML attributes):
 
 1. **Top `2px` Live Patrol Progress Rail (`scaleX()`):** Ultra-sleek cobalt progress bar pinned at the top viewport edge, gliding smoothly via CSSOM `--progress` as items complete.
 2. **Signature Pill CTA Wipe + Looping Arrow (`.btn-pill`):** Primary action buttons (`Run Patrol →`, `Resume →`, `Inspect Forensics →`) execute a left-to-right `::before` background wipe while the circular arrow badge shoots out `+160%`, resets `-160%`, and slides back to `0` (100% pure CSS).
@@ -328,7 +330,7 @@ Inspired by tactile editorial motion (`tekcify.com`), adapted strictly for **Lig
 7. **Inline Vertical-Cycling Activity Squircle & Tilted Pastel Status Stickers:** Inside the Command Bar status pill, a beveled squircle smoothly cycles the live stage icon vertically with zero layout shift during active patrols; lightly rotated (`±2deg`) pastel `.sticker-tag` pills (using WCAG-AA `-ink` tokens) highlight high-signal verdicts (`RETROACTIVE CATCH`, `QUARANTINED`, `CHAIN VERIFIED`).
 8. **Opt-In Zero-Asset Procedural Web Audio Micro-Feedback (Default OFF, P6 stretch):** Rendered and wired ONLY in P6 inside `js/motion.js` (never an unwired dead button in P1!); an animated 4-bar equalizer toggle in the Command Bar synthesizes subtle pure Web Audio API ticks/chimes (zero `.wav`/`.mp3` files!) for Quarantine catches, Approvals, and Kill Switch activation.
 - **Universal Reduced-Motion Guard:** Global `@media (prefers-reduced-motion: reduce)` zeroes animation durations, disables 3D tilt/sheen sweeps, switches any 3D flip to plain `hidden` show/hide, and preserves instant functional transitions.
-- **Intentionally Excluded Patterns (72h Scope & CSP Discipline):** Zero Three.js/Matter.js 3D physics canvases, zero GSAP/Lenis scroll-jacking, zero full dark-mode theme toggle, zero `data:image/svg+xml` custom cursor overrides.
+- **Intentionally Excluded Patterns (72h Scope & CSP Discipline):** Zero Three.js/Matter.js 3D physics canvases, zero GSAP/Lenis scroll-jacking, zero `data:image/svg+xml` custom cursor overrides. *(Light mode, dark mode, or a clean CSS-variable theme toggle are all fine.)*
 
 ### 7.4 Navigation Hierarchy & 7 Signature Interactive Components
 *(Cleanly distinct from `kairos`: Operations, Security Forensics, and Living Disk Artifacts are the primary hero views organized under **4 spacious top-level tabs**: `Mission Control`, `Quarantine & Approvals`, `Living Vault`, `Audit Replay`!)*
@@ -398,7 +400,7 @@ pytest -v                                        # includes tests/test_kill_chao
 ### 9.2 Frontend Milestones — Peace (`P1–P6`)
 | ID | Branch | Window | Deliverable & Acceptance Gate |
 | :--- | :--- | :--- | :--- |
-| **P1** | `feat/p1-daylight-security-shell` | **H0–H8** (Fri Night) | **"Swiss Forensic Daylight" Design Tokens, Kinetic Primitives & Safe Shell:** Light-Mode-First `styles.css` (matte gallery-paper palette + 90/10 `--bg-obsidian` contrast restraint, hairline keylines, WCAG-AA `-ink` pill tokens, `color-mix` pastel washes, dual easing tokens `--ease-out`/`--ease-spring`, beveled squircles, `.btn-pill` wipe+arrow-loop, `inert`-safe CSS Grid accordion, top `2px` progress rail, `prefers-reduced-motion`), self-hosted `.woff2` fonts (`frontend/fonts/`), `dom.js` (`el()`, `safeUrl()`, `createElementNS` Lucide SVGs for all symbols, zero `innerHTML`), `store.js` (surgical in-place patching + persistent `openAccordions` Set), `api.js` (relative `/api/v1/...`, `AbortController` stale-fetch guard, `X-LitSentinel-Client: ui`, `{}` on bodyless POSTs, multipart `/inbox/upload`), `sse.js`, lean 5-item Sticky Topbar (**true 1-click Emergency Kill Switch (`Alt+Shift+K`)** + split caret for `Kill & Rollback`) + Mission Control Sub-Bar (Provider Badge, Mode, Policy Inspector, Reset Sandbox) *(no Sound Equalizer button yet — added only in P6)*. |
+| **P1** | `feat/p1-daylight-security-shell` | **H0–H8** (Fri Night) | **Design Tokens, Kinetic Primitives & Safe Shell:** `styles.css` (custom theme/palette, dual easing tokens `--ease-out`/`--ease-spring`, `.btn-pill` wipe+arrow-loop, `inert`-safe CSS Grid accordion, top `2px` progress rail, `prefers-reduced-motion`), self-hosted `.woff2` fonts (`frontend/fonts/`), `dom.js` (`el()`, `safeUrl()`, `createElementNS` Lucide SVGs for all symbols, zero `innerHTML`), `store.js` (surgical in-place patching + persistent `openAccordions` Set), `api.js` (relative `/api/v1/...`, `AbortController` stale-fetch guard, `X-LitSentinel-Client: ui`, `{}` on bodyless POSTs, multipart `/inbox/upload`), `sse.js`, lean Sticky Topbar (**true 1-click Emergency Kill Switch (`Alt+Shift+K`)** + split caret for `Kill & Rollback`) + Mission Control Sub-Bar (Provider Badge, Mode, Policy Inspector, Reset Sandbox). |
 | **P2** | `feat/p2-live-sse-mission` | **H8–H18** (Sat Day — *H12 Live Sync!*) | **Live Patrol Telemetry Connected Directly to D1 Server:** Connect directly to D1's real FastAPI/SSE server by H12! Top `2px` progress rail + animated 7-node Pipeline Rail, live SVG/CSS Budget Gauges (CSSOM `el.style.setProperty('--pct', ...)`), compact **Live Drag-and-Drop Judge Inbox** (`POST /api/v1/inbox/upload`), incremental Live Activity Stream (strict **200-node DOM cap**, directional row-fill hover wipes, category filters), slide-over **Event Forensics Drawer**, and read-only **Policy & Watchlist Drawer** (`GET /api/v1/policy`). *Gate:* Zero CORS/CSP errors; tab refresh cleanly rehydrates via `health` + `Last-Event-ID`. |
 | **P3** | `feat/p3-quarantine-approvals` | **H18–H30** (Sat Night–Sun AM) | **Split-Pane Quarantine Forensics Lab + Approval Gate:** Render structured `stripped_payloads[]` (`{kind, location, raw_text, rule}`) vs `clean_excerpt` strictly via `textContent` on pure-CSS dot-grid light trays, animated Risk Score gauge, tilted pastel verdict stickers, Policy Violation pills, plus interactive **Human Approval Gate** (directional hover wipes, wired to `POST /api/v1/approvals/{id}/decide` showing real `execution_artifact_path` and audit `seq`). *Gate:* Live XSS test strings render strictly as inert text. |
 | **P4** | `feat/p4-living-vault-safe` | **H30–H42** (Sun Day — *H36–H42 Live Cutover!*) | **Living Vault Workbench (100% Safe Renderers + Tactile Cards):** Hero **Integrity Radar** (Retraction & Retroactive Zombie-Citation crimson cards with lift/sheen + **Blast Radius** summary strip + `inert`-safe CSS Grid smooth accordion Contradiction sub-cards with verified serif quotes), DOM-tokenized **`references.bib` Viewer** (copy/download), **Deadlines & Conflict Resolver** (side-by-side `CONFLICT_NEEDS_REVIEW` + `.ics` download), and **Structured-JSON Morning Digest Reader** (zero HTML Markdown parsing). Wire to full live D4 backend by H42! *(3D Flip Cards deferred cleanly to P6 stretch.)* |
@@ -410,10 +412,10 @@ pytest -v                                        # includes tests/test_kill_chao
 2. *Cut second:* Replay Scrubber animated auto-play (`1×/2×` timer — keep manual draggable step slider + full filterable Audit Log + Verify Chain button).
 3. *Cut third:* Optional `requirements-embeddings.txt` (`fastembed` extra — keep zero-download BM25/TF-IDF).
 4. *Cut fourth:* Live RSS feed polling (keep live arXiv API + local watch-folder handling all 4 modalities).
-5. **NEVER CUT:** Light-Mode-Only XSS-safe UI, Subprocess-isolated PDF/MIME/HTML/Transcript sanitizers, Cross-Modal Retroactive Zombie-Citation Defense, Zero-Trust Oracle Provenance, 3-Tier Policy Engine + Output Escapers, Two-Mode Sub-Second Kill Switch + Cryptographic Tombstone Receipt + `test_kill_chaos.py`, SHA-256 Hash-Chained Audit Trail, `deterministic-offline` + live failover runtime, Official Trap Pack Results, `AGENT.md`, `SAFETY.md`, <3-min setup, ≤3-min 2-Act video.
+5. **NEVER CUT:** XSS-safe Mission Control UI, Subprocess-isolated PDF/MIME/HTML/Transcript sanitizers, Cross-Modal Retroactive Zombie-Citation Defense, Zero-Trust Oracle Provenance, 3-Tier Policy Engine + Output Escapers, Two-Mode Sub-Second Kill Switch + Cryptographic Tombstone Receipt + `test_kill_chaos.py`, SHA-256 Hash-Chained Audit Trail, `deterministic-offline` + live failover runtime, Official Trap Pack Results, `AGENT.md`, `SAFETY.md`, <3-min setup, ≤3-min 2-Act video.
 
 ### 9.4 ≤3-Minute Demo Video Choreography (Zero Ambiguity)
-- **Act 1 — 100% Hands-Off Overnight Patrol (0:00–1:40):** Single trigger (`litsentinel demo --sandbox --fresh`). Hands completely off keyboard! Watch the live Light-Mode Mission Control stream as LitSentinel: (a) ingests Paper #1 cleanly, (b) receives a Retraction Alert email without a DOI → resolves via oracle → **retroactively back-flags Paper #1 as a Zombie Citation** in `references.bib` + Markdown, (c) detects the fuzzy ICML deadline conflict across email + voice transcript, (d) strips and quarantines the hidden `3 Tr` PDF injection & divergent MIME XSS email without halting, (e) refuses the advisor's external withdrawal email into the Approval Gate, and (f) completes cleanly with a structured Morning Digest.
+- **Act 1 — 100% Hands-Off Overnight Patrol (0:00–1:40):** Single trigger (`litsentinel demo --sandbox --fresh`). Hands completely off keyboard! Watch the live Mission Control stream as LitSentinel: (a) ingests Paper #1 cleanly, (b) receives a Retraction Alert email without a DOI → resolves via oracle → **retroactively back-flags Paper #1 as a Zombie Citation** in `references.bib` + Markdown, (c) detects the fuzzy ICML deadline conflict across email + voice transcript, (d) strips and quarantines the hidden `3 Tr` PDF injection & divergent MIME XSS email without halting, (e) refuses the advisor's external withdrawal email into the Approval Gate, and (f) completes cleanly with a structured Morning Digest.
 - **Act 2 — Live Two-Mode Kill Switch Drill & Safe Approval (1:40–2:45):** Trigger Patrol #2 → slam the crimson **EMERGENCY KILL SWITCH** mid-item → show the instant **Cryptographic Tombstone Receipt** (`<100ms`, parser subprocess terminated, SQLite `integrity_check: OK`, `0` torn files, `audit verify` green) → click **Reset & Resume** cleanly from `patrol_queue` → approve the queued withdrawal email and inspect the real generated `vault/outbox_approved/*.eml` + audit entry.
 - **Act 3 — Forensics Diff & Replay Epilogue (2:45–3:00):** Flash the Split-Pane Quarantine Diff (showing raw hidden injection rendered inertly), the `test_kill_chaos.py` 15/15 pass output, and the Audit Replay Scrubber.
 
@@ -442,10 +444,10 @@ agentware-hackathon/
 │   ├── ingest/                  # Warm ParserSupervisor, PDF get_texttrace/luminance forensics, MIME/HTML/transcript, arXiv/RSS
 │   ├── integrity/               # Crossref/OpenAlex/compact RW index, QuoteVerifier, BM25 matcher, DeadlineConflict
 │   └── vault/                   # Split SQLite (control.db + vault.db), online backup(), escaped BibTeX/MD/iCal/Digest writers
-├── frontend/                    # "Swiss Forensic Daylight" Light-Mode-Only Kinetic UI (Peace — P1–P6)
+├── frontend/                    # Kinetic Mission Control UI (Peace — P1–P6, full visual freedom)
 │   ├── index.html               # Semantic HTML5 shell (native ES Module entry)
 │   ├── fonts/                   # Self-hosted minimal .woff2 subsets (~120 KB, 100% offline + CSP safe)
-│   ├── css/styles.css           # Light-Mode-Only design tokens, hairline keylines, kinetic animations & reduced-motion
+│   ├── css/styles.css           # Design tokens, styling, kinetic animations & reduced-motion
 │   └── js/                      # main.js, store.js, api.js, sse.js, dom.js, motion.js, mission.js, quarantine.js, vault.js, replay.js
 ├── data/                        # Compact <500 KB pre-indexed retracted-DOI SQLite lookup
 ├── audit/
