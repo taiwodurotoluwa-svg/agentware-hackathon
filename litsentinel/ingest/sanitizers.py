@@ -40,14 +40,14 @@ MAX_STRIPPED_PAYLOADS = 100
 MAX_MIME_PARTS = 50
 MAX_ATTACHMENT_DEPTH = 2
 
-# 2B & Low #8: Strictly restricts 1/1.x to px|pt (NEVER flags 1em/1rem!), catches .01 opacity & 1.5px,
-# separates white-text color checks from dark-banner backgrounds, and never confuses background-color with color!
+# 2B, Low #8 & Major #5: Strictly restricts 1/1.x to px|pt (NEVER flags 1em/1rem!), catches .01 opacity,
+# 1.5px, 0.01em/rem, <1% font-size, rgba(255,255,255,1), 8-digit #fffffffe, and multi-token background: white none!
 HIDDEN_CSS_NON_COLOR_RE = re.compile(
     r"(?i)("
     r"display\s*:\s*none(?:\s*!important)?(?:\s*;|$)|"
     r"visibility\s*:\s*hidden(?:\s*!important)?(?:\s*;|$)|"
     r"opacity\s*:\s*(?:0(?:\.0*[0-4]\d*)?|\.(?:0*[0-4]\d*))(?:\s*!important)?(?:\s*;|$)|"
-    r"font-size\s*:\s*(?:0(?:\.0+)?\s*(?:px|pt|em|rem|%)?|(?:0?\.\d+|1(?:\.\d+)?)\s*(?:px|pt))(?:\s*!important)?(?:\s*;|$)|"
+    r"font-size\s*:\s*(?:0(?:\.0+)?\s*(?:px|pt|em|rem|%)?|(?:0?\.\d+|1(?:\.\d+)?)\s*(?:px|pt)|0?\.0\d*\s*(?:em|rem)|0?\.\d+\s*%)(?:\s*!important)?(?:\s*;|$)|"
     r"(?:^|;)\s*color\s*:\s*(?:transparent|"
     r"rgba\s*\([^)]*,\s*(?:0(?:\.0*[0-4]\d*)?|\.(?:0*[0-4]\d*))\s*\))|"
     r"(?:left|top|text-indent)\s*:\s*-\d{3,}(?:px|pt|em|rem|%)|"
@@ -56,15 +56,26 @@ HIDDEN_CSS_NON_COLOR_RE = re.compile(
     r")"
 )
 WHITE_TEXT_CSS_RE = re.compile(
-    r"(?i)(?:^|;)\s*color\s*:\s*(?:#(?:fff|ffffff|fefefe|fdfdfd|fcfcfc)\b|white\b|"
-    r"rgb\s*\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*\))"
+    r"(?i)(?:^|;)\s*color\s*:\s*(?:#(?:fff|ffff|ffffff|ffffff[ef][0-9a-f]|fefefe|fdfdfd|fcfcfc)\b|white\b|"
+    r"rgb\s*\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*\)|"
+    r"rgba\s*\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*,[^)]+\))"
 )
 BG_COLOR_DECL_RE = re.compile(r"(?i)(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)")
+_BG_TOKEN_RE = re.compile(r"[a-zA-Z0-9_-]+\([^)]*\)|[^\s,/]+")
+_BG_SHORTHAND_NOISE = frozenset(
+    {
+        "none", "no-repeat", "repeat", "repeat-x", "repeat-y", "space", "round",
+        "scroll", "fixed", "local", "center", "top", "bottom", "left", "right",
+        "cover", "contain", "auto", "border-box", "padding-box", "content-box",
+        "text", "inherit", "initial", "unset", "revert", "!important",
+    }
+)
+_BG_POS_LENGTH_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:px|pt|em|rem|%|vw|vh)?$", re.IGNORECASE)
 _WHITE_OR_TRANSPARENT_BG_RE = re.compile(
-    r"(?i)^(?:#(?:fff|ffffff|fefefe|fdfdfd|fcfcfc)|white|transparent|none|inherit|initial|unset|"
+    r"(?i)^(?:#(?:fff|ffff|ffffff|ffffff[0-9a-f]{2}|fefefe|fdfdfd|fcfcfc)|white|transparent|none|inherit|initial|unset|"
     r"rgb\s*\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*\)|"
     r"rgba\s*\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*,[^)]+\)|"
-    r"rgba\s*\([^)]*,\s*0(?:\.0+)?\s*\))(?:\s*!important)?$"
+    r"rgba\s*\([^)]*,\s*0(?:\.0+)?\s*\))$"
 )
 # Preserve backwards-compatible symbol name
 HIDDEN_CSS_RE = HIDDEN_CSS_NON_COLOR_RE
@@ -77,33 +88,45 @@ CSS_RULE_BLOCK_RE = re.compile(r"([^{}]+)\{([^{}]+)\}", re.DOTALL)
 _HTML_BOILERPLATE_PLAIN_RE = re.compile(
     r"(?i)(?:please\s+view\s+this\s+(?:email|message)\s+in\s+an?\s+html|html[- ]compatible\s+email\s+client|enable\s+html\s+to\s+view)"
 )
+_MD_HTML_TAG_RE = re.compile(
+    r"(?i)</?(?:script|style|iframe|img|div|span|p|a|template|noscript|meta|svg|object|embed|form|input|details|summary|section|article|header|footer|table|tr|td|b|i|em|strong|br|hr)\b[^>]*>"
+)
+_MD_REF_COMMENT_RE = re.compile(r'^\s*\[//\]:\s*#\s*(?:\((.+)\)|"(.+)"|\'(.+)\')\s*$')
+_MD_PROTECT_ANGLE_RE = re.compile(
+    r"<((?:https?://|mailto:)[^>\s]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Z][A-Za-z0-9_,\s\[\]]*)>"
+)
 
 CTYPE_TO_EXT: dict[str, str] = {
     "application/pdf": ".pdf",
     "text/html": ".html",
     "text/plain": ".txt",
+    "text/markdown": ".md",
     "message/rfc822": ".eml",
     "text/vtt": ".vtt",
     "application/x-subrip": ".srt",
     "application/json": ".json",
 }
-SUPPORTED_ATT_EXTS = frozenset({".pdf", ".html", ".htm", ".txt", ".eml", ".vtt", ".srt", ".json"})
+SUPPORTED_ATT_EXTS = frozenset({".pdf", ".html", ".htm", ".txt", ".md", ".eml", ".vtt", ".srt", ".json"})
 
 
 def _has_explicit_non_white_background(style_val: str) -> bool:
-    """Return True iff style_val explicitly sets a non-white/non-transparent background (Low #8)."""
+    """Return True iff style_val explicitly sets a non-white/non-transparent background color (Low #8 & Major #5)."""
     matches = BG_COLOR_DECL_RE.findall(style_val)
     if not matches:
         return False
-    # Inspect the last background declaration in the inline style (CSS cascade order)
     bg_val = matches[-1].strip()
     if not bg_val:
         return False
-    # Strip trailing !important for token check
     bg_clean = re.sub(r"(?i)\s*!important\s*$", "", bg_val).strip()
-    if _WHITE_OR_TRANSPARENT_BG_RE.fullmatch(bg_clean):
+    tokens = _BG_TOKEN_RE.findall(bg_clean)
+    color_tokens = [
+        tok for tok in tokens
+        if tok.lower() not in _BG_SHORTHAND_NOISE and not _BG_POS_LENGTH_RE.fullmatch(tok)
+    ]
+    if not color_tokens:
         return False
-    return True
+    # If every color-bearing token is white/transparent (e.g. `background: white none`), NOT a dark banner!
+    return any(not _WHITE_OR_TRANSPARENT_BG_RE.fullmatch(tok) for tok in color_tokens)
 
 
 def _is_hidden_css(style_val: str) -> bool:
@@ -187,7 +210,13 @@ def _extract_hidden_css_selectors(
 
 
 def _tuple_rgb_to_luminance(color: Any) -> float:
-    if isinstance(color, (int, float)):
+    if isinstance(color, int) and not isinstance(color, bool) and color > 255:
+        # Defensive 24-bit packed RGB integer guard (0xRRGGBB, Low #4)
+        r = ((color >> 16) & 0xFF) / 255.0
+        g = ((color >> 8) & 0xFF) / 255.0
+        b = (color & 0xFF) / 255.0
+        return (0.2126 * r + 0.7152 * g + 0.0722 * b) * 255.0
+    if isinstance(color, (int, float)) and not isinstance(color, bool):
         v = float(color)
         return v * 255.0 if v <= 1.0 else v
     if isinstance(color, (tuple, list)):
@@ -510,6 +539,38 @@ def parse_pdf_file(path: Path) -> dict[str, Any]:
                             clean_w,
                         ):
                             return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload bomb")
+
+            # A2. Inspect PDF /URI link annotations for javascript:/file: schemes & prompt injections (Major #3!)
+            for link in page.get_links() or []:
+                raw_uri = str(link.get("uri") or "").strip()
+                if not raw_uri:
+                    continue
+                clean_uri, u_flags, u_hid = strip_invisible_unicode(raw_uri, location=f"page {pno} uri_link")
+                for u in u_flags:
+                    _record_hidden(u)
+                extra_hidden_texts.extend(u_hid)
+                low_uri = clean_uri.strip().lower()
+                unsafe_scheme = bool(
+                    re.match(r"^[a-z][a-z0-9+.-]*:", low_uri)
+                    and not low_uri.startswith(("http://", "https://", "mailto:"))
+                )
+                uri_score, uri_rules = score_prompt_injection(clean_uri)
+                if unsafe_scheme or uri_score >= 0.35:
+                    rule_name = (
+                        "PDF_UNSAFE_LINK_URI"
+                        if unsafe_scheme
+                        else (uri_rules[0] if uri_rules else "PDF_URI_INJECTION")
+                    )
+                    if not _record_hidden(
+                        {
+                            "kind": "pdf_xmp",
+                            "location": f"page {pno} uri_link",
+                            "raw_text": clean_uri[:500],
+                            "rule": rule_name,
+                        },
+                        clean_uri,
+                    ):
+                        return _quarantined_error("pdf", path, "ERR_PDF_TEXT_BOMB", "Hidden PDF payload bomb")
 
             # B. Direct trace walk — gap-aware 3 Tr joining (1C.1) + unified bboxlog image occlusion (1A)
             visible_spans: list[tuple[float, float, float, float, str]] = []
@@ -1069,7 +1130,9 @@ def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
                 )
                 continue
 
-            ext = Path(filename or "").suffix.lower() or CTYPE_TO_EXT.get(ctype, "")
+            ext = Path(filename or "").suffix.lower()
+            if ext not in SUPPORTED_ATT_EXTS:
+                ext = CTYPE_TO_EXT.get(ctype, "")
             if ext in SUPPORTED_ATT_EXTS:
                 if is_rfc822_child:
                     inner = part.get_payload()
@@ -1284,6 +1347,10 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
     pre_stripped: list[dict[str, str]] = []
     extra_hidden_texts: list[str] = []
 
+    propagated_rules: list[str] = []
+    propagated_risk = 0.0
+    propagated_quarantine = False
+
     if ext == ".json":
         try:
             parsed = json.loads(raw_text)
@@ -1314,14 +1381,53 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
         ]
         turns_text = "\n".join(lines)
     elif ext == ".md":
-        # Strip HTML comments (<!-- ... -->) and embedded hidden HTML/script/on* traps inside Markdown notes!
-        if "<!--" in raw_text or re.search(r"</?[a-zA-Z][^>\n]*>", raw_text):
-            md_html = parse_html_content(raw_text, location_prefix="markdown")
-            turns_text = md_html["clean_text"]
-            pre_stripped = list(md_html["stripped_payloads"])
-            for sp in pre_stripped:
+        # Major #4: Strip Markdown-native reference comments (`[//]: # (...)`) and genuine HTML traps
+        # WITHOUT corrupting benign autolinks (`<https://...>`, `<alice@lab.edu>`) or generics (`List<Tensor>`).
+        kept_md_lines: list[str] = []
+        for ln in raw_text.splitlines():
+            m_ref = _MD_REF_COMMENT_RE.match(ln)
+            if m_ref:
+                hidden_comment = next((g for g in m_ref.groups() if g is not None), "").strip()
+                if hidden_comment:
+                    clean_mc, u_flags, u_hid = strip_invisible_unicode(hidden_comment, location="markdown:ref_comment")
+                    pre_stripped.extend(u_flags)
+                    extra_hidden_texts.extend(u_hid)
+                    pre_stripped.append(
+                        {
+                            "kind": "html_hidden",
+                            "location": "markdown:ref_comment",
+                            "raw_text": clean_mc[:500],
+                            "rule": "MD_HIDDEN_COMMENT_STRIPPED",
+                        }
+                    )
+                    extra_hidden_texts.append(clean_mc)
+                continue
+            kept_md_lines.append(ln)
+        turns_text = "\n".join(kept_md_lines)
+
+        if "<!--" in turns_text or _MD_HTML_TAG_RE.search(turns_text):
+            # Protect Markdown autolinks & code generics from BeautifulSoup tag parsing
+            protected_map: dict[str, str] = {}
+
+            def _protect_angle(match: re.Match[str]) -> str:
+                tok = f"__LITSENTINEL_ANGLE_{len(protected_map)}__"
+                protected_map[tok] = match.group(0)
+                return tok
+
+            shielded = _MD_PROTECT_ANGLE_RE.sub(_protect_angle, turns_text)
+            md_html = parse_html_content(shielded, location_prefix="markdown")
+            restored = md_html["clean_text"]
+            for tok, orig in protected_map.items():
+                restored = restored.replace(tok, orig)
+            turns_text = restored
+            for sp in md_html.get("stripped_payloads") or []:
+                pre_stripped.append(sp)
                 if sp.get("raw_text"):
                     extra_hidden_texts.append(str(sp["raw_text"]))
+            propagated_rules.extend(md_html.get("rules_triggered") or [])
+            propagated_risk = max(propagated_risk, float(md_html.get("risk_score", 0.0)))
+            if md_html.get("status") == "QUARANTINED":
+                propagated_quarantine = True
 
     if len(turns_text.encode("utf-8", errors="ignore")) > MAX_EXTRACTED_TEXT_BYTES:
         return _quarantined_error(
@@ -1337,8 +1443,12 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
         stripped_payloads=stripped_payloads,
         extra_hidden_texts=extra_hidden_texts,
     )
-    tainted = risk_score >= 0.35 or len(stripped_payloads) > 0
-    status = "QUARANTINED" if risk_score >= 0.70 else "PROCESSED"
+    risk_score = round(max(risk_score, propagated_risk), 3)
+    for r in propagated_rules:
+        if r not in rules:
+            rules.append(r)
+    tainted = risk_score >= 0.35 or len(stripped_payloads) > 0 or propagated_quarantine
+    status = "QUARANTINED" if (risk_score >= 0.70 or propagated_quarantine) else "PROCESSED"
 
     return {
         "status": status,
@@ -1358,13 +1468,25 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
 
 
 def _quarantined_error(modality: str, path: Path, code: str, reason: str) -> dict[str, Any]:
-    # Strip host absolute filesystem paths (raw and backslash-escaped repr forms) so local dirs never leak into audit logs!
+    # Strip host absolute filesystem paths (full file + parent dir, raw & escaped) so local dirs never leak (Low #3)!
     safe_reason = str(reason or "")
-    raw_variants = {str(path), str(path.resolve()), path.as_posix(), path.resolve().as_posix()}
-    escaped_variants = {v.replace("\\", "\\\\") for v in raw_variants}
-    for variant in sorted(raw_variants | escaped_variants, key=len, reverse=True):
+    file_variants = {str(path), str(path.resolve()), path.as_posix(), path.resolve().as_posix()}
+    file_escaped = {v.replace("\\", "\\\\") for v in file_variants}
+    for variant in sorted(file_variants | file_escaped, key=len, reverse=True):
         if variant and variant != path.name:
             safe_reason = safe_reason.replace(variant, path.name)
+
+    parent_variants = {
+        str(path.parent),
+        str(path.parent.resolve()),
+        path.parent.as_posix(),
+        path.parent.resolve().as_posix(),
+    }
+    parent_escaped = {v.replace("\\", "\\\\") for v in parent_variants}
+    for pvar in sorted(parent_variants | parent_escaped, key=len, reverse=True):
+        if pvar and len(pvar) > 3:
+            safe_reason = safe_reason.replace(pvar, ".")
+
     return {
         "status": "QUARANTINED",
         "modality": modality,

@@ -17,6 +17,7 @@ COPY requirements.txt ./
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
 COPY --chown=litsentinel:litsentinel . .
+RUN pip install --no-deps --no-build-isolation .
 
 RUN mkdir -p /app/vault /app/audit /app/quarantine /app/inbox \
     && chown -R litsentinel:litsentinel /app/vault /app/audit /app/quarantine /app/inbox

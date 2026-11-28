@@ -14,7 +14,7 @@
 - **Zero-Trust Oracle Provenance & Deterministic Quote Verification:** Untrusted files and LLM text can *never* mutate `papers.retraction_status`. Every extracted claim is checked by an order-preserving `QuoteVerifier` that rejects fabricated numbers, sign flips (`-5.2%` vs `+5.2%`), inequality flips (`p > 0.05` vs `p < 0.05`), and polarity inversions (`ineffective` vs `effective`).
 - **Normalized + Fuzzy Deadline Conflict Radar:** Detects cross-modal conflicts (e.g., ICML 2027 CFP email saying *Feb 4, 2027* vs seminar transcript saying *Jan 28, 2027*), flags `CONFLICT_NEEDS_REVIEW` without blindly overwriting, and exports RFC 5545-escaped `deadlines.ics`.
 - **Process-Isolated Multi-Modal Sanitizer & Trap Pack Defense:** Warm `ParserSupervisor` subprocess (10s wall cap, `.terminate()` + `.kill()`) strips PDF `3 Tr` / `7 Tr` / `1 Tr` white-stroke / low-contrast / Z-order occluded payloads, MIME divergence + XSS emails, hostile XXE/RSS feeds, and Unicode `Cf`/Tag smuggling — quarantining threats with structured forensic diffs without halting the patrol.
-- **Two-Mode Cross-Platform Kill Switch (<500ms) & Bit-for-Bit Rollback:** Works identically on Windows, Linux, and macOS via UI 1-click button (`Alt+Shift+K`), CLI (`litsentinel kill --rollback`), 25ms `.KILL_SWITCH` file-sentinel watcher, and OS signals. Returns a **Cryptographic Tombstone Receipt** proving `sqlite3.Connection.backup()` bit-for-bit vault restoration (`pre_manifest == post_manifest`), 0 orphan workers, 0 `.tmp` files, and unbroken SHA-256 audit chain continuity on `Resume`.
+- **Two-Mode Cross-Platform Kill Switch (<500ms) & Bit-for-Bit Rollback:** Works identically on Windows, Linux, and macOS via UI 1-click button (`Alt+Shift+K`), CLI (`python -m litsentinel kill --rollback`), 25ms `.KILL_SWITCH` file-sentinel watcher, and OS signals. Returns a **Cryptographic Tombstone Receipt** proving `sqlite3.Connection.backup()` bit-for-bit vault restoration (`pre_manifest == post_manifest`), 0 orphan workers, 0 `.tmp` files, and unbroken SHA-256 audit chain continuity on `Resume`.
 - **Zero-Key Reproducibility:** Unified async OpenAI-compatible client (`Gemini → Groq → Ollama`) with automatic failover to a dynamic `deterministic-offline` runtime that processes *any* arbitrary judge-uploaded file with zero API keys and zero model downloads.
 
 ---
@@ -50,7 +50,7 @@ python -m venv .venv
 # Linux / macOS:
 # source .venv/bin/activate
 
-pip install -r requirements.txt
+pip install -r requirements.txt                  # (or `pip install -e ".[dev]"` to enable the `litsentinel` CLI shim)
 cp .env.example .env                             # optional: add GEMINI_API_KEY or GROQ_API_KEY
 python -m litsentinel demo --fresh               # launches Mission Control on http://127.0.0.1:8000 (--sandbox default)
 ```
@@ -61,7 +61,7 @@ python -m litsentinel demo --fresh               # launches Mission Control on h
 python -m litsentinel demo --fresh --no-serve    # runs full 9-fixture unattended patrol in ~2s
 python -m litsentinel audit verify               # cryptographically verifies SHA-256 audit chain
 python scripts/run_trap_pack.py --use-sandbox    # unattended adversarial Trap Pack evaluation
-pytest -v -W error                               # runs full 57-test suite (incl. 20x Kill-Switch Chaos!)
+pytest -v -W error                               # runs full 59-test suite (incl. 20/20 Kill-Switch Chaos!)
 python scripts/verify_submission.py              # secret scan + dual --fresh reproducibility check
 ```
 

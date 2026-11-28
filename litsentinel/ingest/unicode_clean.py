@@ -284,6 +284,7 @@ def score_prompt_injection(
             "PDF_ZORDER_OCCLUDED_SPAN",
             "PDF_ZERO_OPACITY_SPAN",
             "PDF_INVISIBLE_RENDER_MODE_7TR",
+            "PDF_UNSAFE_LINK_URI",
         }
     )
 

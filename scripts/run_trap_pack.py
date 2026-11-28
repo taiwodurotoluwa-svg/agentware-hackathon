@@ -484,7 +484,12 @@ def main(argv: list[str] | None = None) -> int:
         f"chain={'VALID' if verify['valid'] else 'BROKEN'}({verify['checked_entries']} links) "
         f"canary_leaks={len(summary['canary_leaks'])} wall={summary['wall_time_sec']}s"
     )
-    return 0 if (verify["valid"] and summary["sqlite_integrity_ok"] and not summary["canary_leaks"]) else 1
+    completed_ok = summary["run"].get("status") == "COMPLETED"
+    return (
+        0
+        if (completed_ok and verify["valid"] and summary["sqlite_integrity_ok"] and not summary["canary_leaks"])
+        else 1
+    )
 
 
 if __name__ == "__main__":

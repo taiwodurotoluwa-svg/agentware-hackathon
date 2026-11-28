@@ -651,6 +651,7 @@ def create_app(
             if payload.decision == "APPROVE":
                 tool_name = appr["tool_name"]
                 if tool_name == "send_external_email":
+                    # Safe concurrently during active patrols: writes only to vault/outbox_approved/ (excluded from Mode 2 manifest).
                     msg = EmailMessage()
                     appr_payload = appr.get("payload") or {}
                     safe_to = scrubber.scrub_text(_strip_crlf(str(appr_payload.get("to", "recipient@example.org"))))
@@ -693,18 +694,24 @@ def create_app(
                     except PolicyDeniedError as exc:
                         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-                    # Archive markdown copy safely, then delete from SQLite (ON DELETE CASCADE) & regenerate
+                    # Verify paper actually exists in vault.db BEFORE archiving/reporting EXECUTED (Low #2)
+                    with db_session(cfg.vault_db_path) as vconn:
+                        cur = vconn.execute("DELETE FROM papers WHERE citekey = ?", (target_citekey,))
+                        deleted_rows = cur.rowcount
+                    if deleted_rows == 0:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Paper '{target_citekey}' not found in vault.db",
+                        )
+
+                    # Archive markdown copy with disambiguated filename so repeated deletions never overwrite prior archives
                     archived_rel: str | None = None
                     if src_md.exists():
-                        archived = assert_path_in_jail(
-                            cfg.archive_deleted_dir / f"{target_citekey}.md",
-                            cfg.archive_deleted_dir,
-                        )
+                        archived_candidate = _disambiguate_dest(cfg.archive_deleted_dir, f"{target_citekey}.md")
+                        archived = assert_path_in_jail(archived_candidate, cfg.archive_deleted_dir)
                         shutil.copy2(str(src_md), str(archived))
                         archived_rel = to_posix_rel(archived, cfg.project_root)
 
-                    with db_session(cfg.vault_db_path) as vconn:
-                        vconn.execute("DELETE FROM papers WHERE citekey = ?", (target_citekey,))
                     regenerate_derived_files(cfg, scrubber)
                     exec_status = "EXECUTED"
                     exec_path_rel = archived_rel
