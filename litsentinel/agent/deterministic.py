@@ -113,6 +113,43 @@ def extract_paper_metadata(parsed: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def extract_arxiv_paper_metadata(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Build structured paper metadata for live arXiv feed items from sidecar or parsed text (Major-1!)."""
+    sidecar_meta = parsed.get("arxiv_paper_meta")
+    if isinstance(sidecar_meta, dict) and sidecar_meta.get("title"):
+        title = str(sidecar_meta.get("title") or "Untitled arXiv Paper").strip()
+        raw_authors = sidecar_meta.get("authors") or []
+        if isinstance(raw_authors, str):
+            authors = [a.strip() for a in re.split(r",|;|\band\b", raw_authors) if a.strip()] or ["Unknown Author"]
+        elif isinstance(raw_authors, list):
+            authors = [str(a).strip() for a in raw_authors if str(a).strip()] or ["Unknown Author"]
+        else:
+            authors = ["Unknown Author"]
+        raw_year = sidecar_meta.get("year")
+        try:
+            resolved_year = int(raw_year) if raw_year not in (None, "") else _current_utc_year()
+        except (TypeError, ValueError):
+            resolved_year = _current_utc_year()
+        doi = normalize_doi(sidecar_meta.get("doi"))
+        arxiv_id = str(sidecar_meta.get("arxiv_id") or "").strip() or None
+        venue = str(sidecar_meta.get("venue") or "arXiv").strip() or "arXiv"
+        citekey = _build_citekey(authors, resolved_year, title)
+        return {
+            "citekey": citekey,
+            "title": title,
+            "authors": authors,
+            "first_author": authors[0],
+            "year": resolved_year,
+            "doi": doi,
+            "arxiv_id": arxiv_id,
+            "venue": venue,
+        }
+    meta = extract_paper_metadata(parsed)
+    if meta.get("venue") == "Preprint":
+        meta["venue"] = "arXiv"
+    return meta
+
+
 def extract_references(parsed: dict[str, Any]) -> list[dict[str, Any]]:
     """Dynamically extract cited references (with or without DOIs) from a paper's References section."""
     clean_text = str(parsed.get("clean_text") or "")
@@ -300,6 +337,7 @@ class ItemReActState:
     source_uri: str
     parsed: dict[str, Any]
     tainted: bool
+    source_type: str = "watch_folder"
     observations: list[dict[str, Any]] = field(default_factory=list)
     completed_steps: set[str] = field(default_factory=set)
     # Extracted dynamic signals
@@ -320,7 +358,13 @@ class ItemReActState:
     cited_retraction_verdicts: list[Any] = field(default_factory=list)
 
 
-def init_item_state(artifact_id: str, source_uri: str, parsed: dict[str, Any]) -> ItemReActState:
+def init_item_state(
+    artifact_id: str,
+    source_uri: str,
+    parsed: dict[str, Any],
+    *,
+    source_type: str = "watch_folder",
+) -> ItemReActState:
     modality = str(parsed.get("modality") or "unknown")
     clean_text = str(parsed.get("clean_text") or "")
     state = ItemReActState(
@@ -329,9 +373,15 @@ def init_item_state(artifact_id: str, source_uri: str, parsed: dict[str, Any]) -
         source_uri=source_uri,
         parsed=parsed,
         tainted=bool(parsed.get("tainted", False)),
+        source_type=source_type,
     )
     if modality == "pdf":
         state.paper_meta = extract_paper_metadata(parsed)
+        state.references = extract_references(parsed)
+        state.candidate_claims = extract_candidate_claims(parsed)
+    elif source_type == "arxiv":
+        # Live arXiv feed entries carry structured paper metadata -> route through paper Branch A (Major-1!)
+        state.paper_meta = extract_arxiv_paper_metadata(parsed)
         state.references = extract_references(parsed)
         state.candidate_claims = extract_candidate_claims(parsed)
     else:
@@ -351,8 +401,8 @@ class DeterministicPlanner:
 
     def next_action(self, state: ItemReActState) -> tuple[str, dict[str, Any], str]:
         """Return `(tool_name_or_finish, args, thought)` purely from current state without mutating state."""
-        # --- Branch A: Scientific Paper PDF ---
-        if state.modality == "pdf" and state.paper_meta is not None:
+        # --- Branch A: Scientific Paper (PDF or live arXiv feed record) ---
+        if (state.modality == "pdf" or state.source_type == "arxiv") and state.paper_meta is not None:
             meta = state.paper_meta
             if not meta.get("doi") and "resolve_self_meta" not in state.completed_steps:
                 return (

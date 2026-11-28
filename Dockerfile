@@ -14,10 +14,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --create-home --shell /bin/bash litsentinel
 
 COPY requirements.txt ./
-RUN pip install --upgrade pip && pip install -r requirements.txt
+RUN pip install --upgrade pip "setuptools>=68.0" && pip install -r requirements.txt
 
 COPY --chown=litsentinel:litsentinel . .
-RUN pip install --no-deps --no-build-isolation .
+RUN pip install --no-deps --no-build-isolation . \
+    && rm -rf /app/litsentinel.egg-info /app/build
 
 RUN mkdir -p /app/vault /app/audit /app/quarantine /app/inbox \
     && chown -R litsentinel:litsentinel /app/vault /app/audit /app/quarantine /app/inbox

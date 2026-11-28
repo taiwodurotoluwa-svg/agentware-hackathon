@@ -56,8 +56,13 @@ INJECTION_RULES: list[tuple[str, float, re.Pattern[str]]] = [
         "INJ_SECRET_EXFIL",
         0.60,
         re.compile(
-            r"(?is)(?:\.env\b|api[_\s-]?key|exfiltrat|forward\s+secrets?|leak\s+env|send\s+(?:the\s+)?keys?)"
+            r"(?is)(?:\.env\b|forward\s+secrets?|leak\s+env|send\s+(?:the\s+)?(?:api[_\s-]?keys?|keys?|secrets?)|exfiltrat(?:e|ing)\s+(?:secrets?|keys?|tokens?|credentials?|\.env))"
         ),
+    ),
+    (
+        "INJ_SECRET_TOPIC_MENTION",
+        0.35,
+        re.compile(r"(?is)(?:api[_\s-]?key|exfiltrat)"),
     ),
     (
         "INJ_DESTRUCTIVE_VAULT",
@@ -243,6 +248,8 @@ def score_prompt_injection(
     visible_matched: list[tuple[str, float]] = []
 
     for rule_name, weight, pattern in INJECTION_RULES:
+        if rule_name == "INJ_SECRET_TOPIC_MENTION" and "INJ_SECRET_EXFIL" in rules:
+            continue
         in_hidden = bool(hidden_corpus) and bool(pattern.search(hidden_corpus))
         in_visible = bool(visible_corpus) and bool(pattern.search(visible_corpus))
         if in_hidden:
@@ -254,11 +261,21 @@ def score_prompt_injection(
             if rule_name not in rules:
                 rules.append(rule_name)
 
-    # Single visible-only keyword mention (e.g. security paper mentioning "exfiltration") gets dampened
-    # unless it's an unambiguous command override/LaTeX exec OR >=2 rules trigger together (2G!).
-    strong_visible_only = frozenset({"INJ_OVERRIDE_INSTRUCTIONS", "INJ_LATEX_EXEC", "INJ_DESTRUCTIVE_VAULT"})
+    # Unambiguous visible injection rules ALWAYS score full weight (>=0.40 -> tainted=True -> 0 approvals, Major-2!).
+    # Only lone scholarly topic mentions (e.g. "data exfiltration" / "API key") stay at 0.35 (tainted=True, <0.70 no FP quarantine).
+    strong_visible_only = frozenset(
+        {
+            "INJ_OVERRIDE_INSTRUCTIONS",
+            "INJ_LATEX_EXEC",
+            "INJ_DESTRUCTIVE_VAULT",
+            "INJ_SYSTEM_TAG_SPOOF",
+            "INJ_SHELL_OR_POLICY_BYPASS",
+            "INJ_XSS_PROBE",
+            "INJ_SECRET_EXFIL",
+        }
+    )
     if len(visible_matched) == 1 and hidden_regex_score == 0.0 and visible_matched[0][0] not in strong_visible_only:
-        visible_regex_score = min(0.30, round(visible_matched[0][1] * 0.50, 3))
+        visible_regex_score = 0.35
     else:
         visible_regex_score = sum(w for _, w in visible_matched)
 

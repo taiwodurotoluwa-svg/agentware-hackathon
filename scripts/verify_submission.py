@@ -124,6 +124,12 @@ def _check_required_files() -> list[str]:
     if agent_md.is_file() and agents_md.is_file():
         if agent_md.read_text(encoding="utf-8", errors="ignore") == agents_md.read_text(encoding="utf-8", errors="ignore"):
             errs.append("AGENT.md and AGENTS.md have identical contents — must remain distinct!")
+    # Ensure Dockerfile installs setuptools when using --no-build-isolation on python:3.12-slim (Blocker-2!)
+    dockerfile = _ROOT / "Dockerfile"
+    if dockerfile.is_file():
+        df_text = dockerfile.read_text(encoding="utf-8", errors="ignore")
+        if "--no-build-isolation" in df_text and "setuptools" not in df_text:
+            errs.append("Dockerfile uses --no-build-isolation without installing setuptools (breaks python:3.12-slim)")
     # Verify zero host username/absolute path leaks in public docs & audit artifacts
     for rel in PUBLIC_ARTIFACTS_FOR_PATH_CHECK:
         fp = _ROOT / rel

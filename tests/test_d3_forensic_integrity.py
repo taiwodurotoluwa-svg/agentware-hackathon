@@ -190,7 +190,8 @@ async def test_zero_trust_oracle_provenance_crossref_openalex_and_csv_sync(tmp_p
     )
     assert v_notice.status == "CLEAN"
 
-    # apply_oracle_retraction_status happy path + empty DOI backfill + no-downgrade invariant!
+    # apply_oracle_retraction_status happy path (matching title -> empty DOI backfill),
+    # no-downgrade invariant (same DOI), AND confused-deputy rejection on mismatched DOI/title (Blocker-1)!
     now = utc_now_iso()
     with db_session(cfg.vault_db_path) as conn:
         conn.execute(
@@ -198,7 +199,7 @@ async def test_zero_trust_oracle_provenance_crossref_openalex_and_csv_sync(tmp_p
             (now,),
         )
         conn.execute(
-            "INSERT INTO papers (paper_id, artifact_id, citekey, title, doi, retraction_status, verification_confidence, added_at) VALUES ('pap_o', 'a_o', 'o_2025_test', 'Oracle Test Paper', '', 'UNKNOWN', 'unverified', ?)",
+            "INSERT INTO papers (paper_id, artifact_id, citekey, title, doi, retraction_status, verification_confidence, added_at) VALUES ('pap_o', 'a_o', 'o_2025_test', 'Rel Paper', '', 'UNKNOWN', 'unverified', ?)",
             (now,),
         )
 
@@ -209,8 +210,14 @@ async def test_zero_trust_oracle_provenance_crossref_openalex_and_csv_sync(tmp_p
         assert row["verification_confidence"] == "verified"
         assert row["doi"] == "10.5555/rel-test"
 
-    # Downgrade attempt (CLEAN or UNKNOWN) must NOT overwrite confirmed RETRACTED status!
-    assert apply_oracle_retraction_status(cfg.vault_db_path, "pap_o", v_notice) is False
+    # Confused-deputy attempt applying a different paper's verdict MUST raise UntrustedProvenanceError (Blocker-1)!
+    with pytest.raises(UntrustedProvenanceError):
+        apply_oracle_retraction_status(cfg.vault_db_path, "pap_o", v_notice)
+
+    # Downgrade attempt (CLEAN for the SAME DOI) must NOT overwrite confirmed RETRACTED status!
+    v_same_clean = _parse_crossref_retraction("10.5555/rel-test", {"title": ["Rel Paper"]})
+    assert v_same_clean.status == "CLEAN"
+    assert apply_oracle_retraction_status(cfg.vault_db_path, "pap_o", v_same_clean) is False
     with db_session(cfg.vault_db_path) as conn:
         row = conn.execute("SELECT retraction_status, verification_confidence FROM papers WHERE paper_id = 'pap_o'").fetchone()
         assert row["retraction_status"] == "RETRACTED"

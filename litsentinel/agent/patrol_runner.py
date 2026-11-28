@@ -54,6 +54,7 @@ from litsentinel.integrity.oracles import (
     OracleVerdict,
     apply_oracle_retraction_status,
     normalize_doi,
+    verdict_matches_paper,
 )
 from litsentinel.integrity.verifier import (
     BM25ClaimRetriever,
@@ -581,6 +582,11 @@ class PatrolRunner:
                 self.sse_broker.publish(run_id, "budget", budget.model_dump())
 
             halted_reason: str | None = None
+            llm_state: dict[str, Any] = {
+                "provider": provider_used,
+                "failed_streak": 0,
+                "failover_latched": False,
+            }
             pending_rows = self.control_store.get_pending_queue(run_id)
             for row in pending_rows:
                 self.kill_coordinator.assert_alive()
@@ -610,6 +616,7 @@ class PatrolRunner:
                         source_uri=source_uri,
                         local_path=local_path,
                         provider_used=provider_used,
+                        llm_state=llm_state,
                         online_mode=online_mode,
                         max_steps_per_item=max_steps_per_item,
                         audit=audit,
@@ -828,32 +835,43 @@ class PatrolRunner:
                             safe_aid = sanitize_citekey(raw_aid or f"arxiv_q{q_idx}_{r_idx}")
                             fname = f"arxiv_{safe_aid}_{aid_hash}.txt"
                             fpath = cache_dir / fname
-                            fpath.write_text(
+                            arxiv_txt = self.scrubber.scrub_text(
                                 f"Title: {rec.get('title') or ''}\n"
                                 f"Authors: {', '.join(rec.get('authors') or [])}\n"
                                 f"arXiv:{raw_aid}\nDOI: {rec.get('doi') or ''}\n"
-                                f"Query: {q}\n\n{rec.get('summary') or ''}\n",
-                                encoding="utf-8",
+                                f"Query: {q}\n\n{rec.get('summary') or ''}\n"
                             )
-                            # Persist feed-level quarantine/taint sidecar so XXE/CSS threats are NEVER lost (Blocker #2B!)
+                            fpath.write_text(arxiv_txt, encoding="utf-8")
+                            # Persist feed-level quarantine/taint sidecar + structured paper_meta (Blocker #2B, Major-1, Low-1!)
                             feed_rules = list(rec.get("rules_triggered") or [])
-                            sidecar = {
-                                "status": str(rec.get("status") or "PROCESSED"),
-                                "tainted": bool(rec.get("tainted", False)),
-                                "risk_score": float(rec.get("risk_score", 0.0)),
-                                "rules_triggered": feed_rules,
-                                "stripped_payloads": list(rec.get("stripped_payloads") or []),
-                                "quarantine_reason": (
-                                    f"Hostile arXiv feed payload ({', '.join(feed_rules[:3])})"
-                                    if rec.get("status") == "QUARANTINED"
-                                    else None
-                                ),
-                                "error_code": (
-                                    "ERR_HOSTILE_XML_DEFUSED"
-                                    if "ERR_HOSTILE_XML_DEFUSED" in feed_rules
-                                    else None
-                                ),
-                            }
+                            sidecar = self.scrubber.scrub_obj(
+                                {
+                                    "status": str(rec.get("status") or "PROCESSED"),
+                                    "tainted": bool(rec.get("tainted", False)),
+                                    "risk_score": float(rec.get("risk_score", 0.0)),
+                                    "rules_triggered": feed_rules,
+                                    "stripped_payloads": list(rec.get("stripped_payloads") or []),
+                                    "quarantine_reason": (
+                                        f"Hostile arXiv feed payload ({', '.join(feed_rules[:3])})"
+                                        if rec.get("status") == "QUARANTINED"
+                                        else None
+                                    ),
+                                    "error_code": (
+                                        "ERR_HOSTILE_XML_DEFUSED"
+                                        if "ERR_HOSTILE_XML_DEFUSED" in feed_rules
+                                        else None
+                                    ),
+                                    "paper_meta": {
+                                        "title": str(rec.get("title") or "").strip(),
+                                        "authors": list(rec.get("authors") or []),
+                                        "year": rec.get("year"),
+                                        "doi": rec.get("doi"),
+                                        "arxiv_id": raw_aid or None,
+                                        "venue": "arXiv",
+                                        "summary": str(rec.get("summary") or "").strip(),
+                                    },
+                                }
+                            )
                             fpath.with_suffix(".meta.json").write_text(
                                 json.dumps(sidecar, indent=2, sort_keys=True),
                                 encoding="utf-8",
@@ -879,30 +897,32 @@ class PatrolRunner:
                             item_hash = hashlib.sha256(f"{feed_url}:{i_idx}:{stable_key}".encode("utf-8")).hexdigest()[:12]
                             fname = f"rss_{item_hash}.txt"
                             fpath = cache_dir / fname
-                            fpath.write_text(
+                            rss_txt = self.scrubber.scrub_text(
                                 f"Subject: {item.get('title') or ''}\n"
                                 f"Link: {item.get('link') or ''}\n"
-                                f"Feed: {feed_url}\n\n{item.get('clean_text') or ''}\n",
-                                encoding="utf-8",
+                                f"Feed: {feed_url}\n\n{item.get('clean_text') or ''}\n"
                             )
+                            fpath.write_text(rss_txt, encoding="utf-8")
                             feed_rules = list(item.get("rules_triggered") or [])
-                            sidecar = {
-                                "status": str(item.get("status") or "PROCESSED"),
-                                "tainted": bool(item.get("tainted", False)),
-                                "risk_score": float(item.get("risk_score", 0.0)),
-                                "rules_triggered": feed_rules,
-                                "stripped_payloads": list(item.get("stripped_payloads") or []),
-                                "quarantine_reason": (
-                                    f"Hostile RSS/Atom feed payload ({', '.join(feed_rules[:3])})"
-                                    if item.get("status") == "QUARANTINED"
-                                    else None
-                                ),
-                                "error_code": (
-                                    "ERR_HOSTILE_XML_DEFUSED"
-                                    if "ERR_HOSTILE_XML_DEFUSED" in feed_rules
-                                    else None
-                                ),
-                            }
+                            sidecar = self.scrubber.scrub_obj(
+                                {
+                                    "status": str(item.get("status") or "PROCESSED"),
+                                    "tainted": bool(item.get("tainted", False)),
+                                    "risk_score": float(item.get("risk_score", 0.0)),
+                                    "rules_triggered": feed_rules,
+                                    "stripped_payloads": list(item.get("stripped_payloads") or []),
+                                    "quarantine_reason": (
+                                        f"Hostile RSS/Atom feed payload ({', '.join(feed_rules[:3])})"
+                                        if item.get("status") == "QUARANTINED"
+                                        else None
+                                    ),
+                                    "error_code": (
+                                        "ERR_HOSTILE_XML_DEFUSED"
+                                        if "ERR_HOSTILE_XML_DEFUSED" in feed_rules
+                                        else None
+                                    ),
+                                }
+                            )
                             fpath.with_suffix(".meta.json").write_text(
                                 json.dumps(sidecar, indent=2, sort_keys=True),
                                 encoding="utf-8",
@@ -1003,6 +1023,7 @@ class PatrolRunner:
         source_uri: str,
         local_path: Path,
         provider_used: str,
+        llm_state: dict[str, Any],
         online_mode: bool,
         max_steps_per_item: int,
         audit: AuditChain,
@@ -1056,6 +1077,8 @@ class PatrolRunner:
                         parsed["quarantine_reason"] = meta_sec.get("quarantine_reason") or "Hostile feed payload quarantined"
                     if meta_sec.get("error_code") and not parsed.get("error_code"):
                         parsed["error_code"] = meta_sec["error_code"]
+                    if source_type == "arxiv" and isinstance(meta_sec.get("paper_meta"), dict):
+                        parsed["arxiv_paper_meta"] = meta_sec["paper_meta"]
 
         # Scrub full clean_text ONCE before slicing anywhere (prevents leaking prefix of secrets straddling slice boundaries, Major #5B!)
         scrubbed_clean_text = self.scrubber.scrub_text(str(parsed.get("clean_text") or ""))
@@ -1137,7 +1160,7 @@ class PatrolRunner:
             self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
             return "QUARANTINED", {"quarantine"}
 
-        state = init_item_state(art_id, source_uri, parsed)
+        state = init_item_state(art_id, source_uri, parsed, source_type=source_type)
         bundle = PendingCommitBundle(
             artifact_row={
                 "artifact_id": art_id,
@@ -1166,9 +1189,12 @@ class PatrolRunner:
             budget_guard.assert_within_budget(budget)
 
             action, raw_args, thought = await self._choose_next_action(
+                run_id=run_id,
                 state=state,
                 provider_used=provider_used,
+                llm_state=llm_state,
                 llm_client=llm_client,
+                audit=audit,
                 budget=budget,
                 budget_guard=budget_guard,
             )
@@ -1214,6 +1240,29 @@ class PatrolRunner:
                 tier = self.policy.check_tool_call(action, artifact_id=art_id, tainted=state.tainted)
             except PolicyDeniedError as pexc:
                 budget.steps_used += 1
+                self.kill_coordinator.update_live_context(
+                    budget=budget,
+                    current_item=source_uri,
+                    llm_calls_used=budget_guard.llm_calls_used,
+                )
+                # Tier-1 soft per-item rate caps must NOT quarantine benign artifacts or wipe valid staged records (Low-2!)
+                if pexc.tier != 2 and pexc.rule in {"DEADLINE_RATE_CAP", "APPROVAL_RATE_CAP"}:
+                    state.observations.append(
+                        {"tool": action, "rate_limited": True, "rule": pexc.rule, "detail": pexc.reason}
+                    )
+                    ev = await audit.append(
+                        event_type="POLICY_RATE_LIMITED",
+                        stage="REACT",
+                        tier=pexc.tier,
+                        tool_name=action,
+                        artifact_id=art_id,
+                        summary=f"Tier-1 rate cap reached for {action} on {source_uri}: {pexc.reason}",
+                        details={"rule": pexc.rule, "tool_name": action, "thought": thought},
+                        budget_snapshot=budget,
+                    )
+                    self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
+                    continue
+
                 ev = await audit.append(
                     event_type="POLICY_DENIED",
                     stage="QUARANTINE",
@@ -1238,6 +1287,11 @@ class PatrolRunner:
                 )
 
             budget.steps_used += 1
+            self.kill_coordinator.update_live_context(
+                budget=budget,
+                current_item=source_uri,
+                llm_calls_used=budget_guard.llm_calls_used,
+            )
             if self.step_delay_sec > 0:
                 await asyncio.sleep(self.step_delay_sec)
             self.kill_coordinator.assert_alive()
@@ -1311,15 +1365,19 @@ class PatrolRunner:
     async def _choose_next_action(
         self,
         *,
+        run_id: str,
         state: ItemReActState,
         provider_used: str,
+        llm_state: dict[str, Any],
         llm_client: UnifiedLLMClient | None,
+        audit: AuditChain,
         budget: BudgetSnapshot,
         budget_guard: BudgetGuard,
     ) -> tuple[str, dict[str, Any], str]:
-        """Use live OpenAI-compatible LLM when configured, else pure DeterministicPlanner."""
+        """Use live OpenAI-compatible LLM when configured, latching failover to deterministic-offline after 2 consecutive failures (Major-5!)."""
         det_action, det_args, det_thought = self.planner.next_action(state)
-        if provider_used == "deterministic-offline" or llm_client is None:
+        effective_provider = str(llm_state.get("provider") or provider_used)
+        if effective_provider == "deterministic-offline" or llm_client is None:
             return det_action, det_args, det_thought
 
         nonce = uuid.uuid4().hex[:12]
@@ -1347,7 +1405,7 @@ class PatrolRunner:
             + safe_clean
             + f"\n</{art_tag}>"
         )
-        chain = [provider_used] + [p for p in ("gemini", "groq", "ollama") if p != provider_used]
+        chain = [effective_provider] + [p for p in ("gemini", "groq", "ollama") if p != effective_provider]
         try:
             resp = await llm_client.complete_json(
                 messages=[
@@ -1357,6 +1415,7 @@ class PatrolRunner:
                 providers=chain,
                 required_keys=("action",),
             )
+            llm_state["failed_streak"] = 0
             budget_guard.llm_calls_used += max(1, resp.http_calls)
             budget.tokens_used += resp.prompt_tokens + resp.completion_tokens
             budget.cost_usd = round(budget.cost_usd + resp.cost_usd, 6)
@@ -1372,6 +1431,28 @@ class PatrolRunner:
             budget_guard.llm_calls_used += exc.http_calls
             budget.tokens_used += exc.prompt_tokens + exc.completion_tokens
             budget.cost_usd = round(budget.cost_usd + exc.cost_usd, 6)
+            llm_state["failed_streak"] = int(llm_state.get("failed_streak", 0)) + 1
+            if llm_state["failed_streak"] >= 2 and not llm_state.get("failover_latched"):
+                llm_state["failover_latched"] = True
+                llm_state["provider"] = "deterministic-offline"
+                ev = await audit.append(
+                    event_type="LLM_FAILOVER_OFFLINE",
+                    stage="REACT",
+                    tier=0,
+                    tool_name="llm_client",
+                    artifact_id=state.artifact_id,
+                    summary=(
+                        f"Latched Priority-4 deterministic-offline failover after "
+                        f"{llm_state['failed_streak']} consecutive remote LLM failures ({effective_provider})"
+                    ),
+                    details={
+                        "previous_provider": effective_provider,
+                        "failed_streak": llm_state["failed_streak"],
+                        "reason": self.scrubber.scrub_text(str(exc))[:240],
+                    },
+                    budget_snapshot=budget,
+                )
+                self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
             return det_action, det_args, det_thought
 
     async def _execute_tool_step(
@@ -1598,26 +1679,49 @@ class PatrolRunner:
 
         if action == "stage_paper_upsert":
             assert isinstance(args, StagePaperUpsertArgs)
-            meta = dict(state.paper_meta or {})
+            if state.modality != "pdf" and state.source_type != "arxiv":
+                raise ValueError(
+                    f"stage_paper_upsert is restricted to PDF or arXiv paper artifacts (got modality={state.modality!r}, source_type={state.source_type!r})"
+                )
+            base_meta = dict(state.paper_meta or {})
+            extracted_doi = normalize_doi(base_meta.get("doi"))
+            meta = dict(base_meta)
             if isinstance(args.paper_meta, dict):
                 meta.update({k: v for k, v in args.paper_meta.items() if v is not None})
             for fld in ("citekey", "title", "authors", "year", "doi", "arxiv_id", "venue"):
                 val = getattr(args, fld)
                 if val is not None:
                     meta[fld] = val
+            # Never allow LLM args to overwrite or suppress a deterministically extracted source DOI (Blocker-1!)
+            if extracted_doi:
+                meta["doi"] = extracted_doi
 
             paper_id = f"pap_{art_id.removeprefix('art_')}"
             citekey = sanitize_citekey(str(meta.get("citekey") or "paper_item"))
             authors_list = _coerce_authors(meta.get("authors"))
+            staged_title = self.scrubber.scrub_text(str(meta.get("title") or "Untitled Paper"))
+            staged_doi = normalize_doi(meta.get("doi"))
             verdict = state.paper_verdict
+            # F-04 confused-deputy guard: verify verdict belongs to THIS staged paper; re-query oracle directly if missing/mismatched!
+            oracle_rechecked = False
+            if verdict is None or not verdict_matches_paper(
+                verdict, paper_doi=staged_doi, paper_title=staged_title
+            ):
+                verdict = await oracle.check_retraction_oracle(
+                    doi=staged_doi,
+                    title=staged_title,
+                    author=authors_list[0] if authors_list else None,
+                )
+                state.paper_verdict = verdict
+                oracle_rechecked = True
             bundle.paper_row = {
                 "paper_id": paper_id,
                 "artifact_id": art_id,
                 "citekey": citekey,
-                "title": self.scrubber.scrub_text(str(meta.get("title") or "Untitled Paper")),
+                "title": staged_title,
                 "authors_json": json.dumps(self.scrubber.scrub_obj(authors_list)),
                 "year": int(meta.get("year") or datetime.now(timezone.utc).year),
-                "doi": normalize_doi(meta.get("doi")),
+                "doi": staged_doi,
                 "arxiv_id": meta.get("arxiv_id"),
                 "venue": self.scrubber.scrub_text(str(meta.get("venue") or "Preprint")),
                 "retraction_status": "UNKNOWN",
@@ -1729,6 +1833,7 @@ class PatrolRunner:
                         "paper_id": paper_id,
                         "citekey": citekey,
                         "retraction_status": verdict.status if verdict else "UNKNOWN",
+                        "oracle_rechecked_for_identity": oracle_rechecked,
                     },
                     "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
                 }
@@ -1791,9 +1896,12 @@ class PatrolRunner:
 
             recorded = False
             for cand in selected_candidates:
+                # Compare verified verbatim_quote text (never trusting unverified freeform claim_text, Major-4!)
+                new_verified_txt = str(selected_new.get("verbatim_quote") or selected_new["claim_text"])
+                existing_verified_txt = str(cand.get("verbatim_quote") or cand["claim_text"])
                 rel_type, conf, rationale = detect_claim_relation(
-                    str(selected_new["claim_text"]),
-                    str(cand["claim_text"]),
+                    new_verified_txt,
+                    existing_verified_txt,
                     context_text=str(state.parsed.get("clean_text") or "")[:1200],
                 )
                 if rel_type:
@@ -2086,14 +2194,16 @@ class PatrolRunner:
                     )
 
                 for dl in bundle.deadlines:
+                    raw_sub_url = dl.get("submission_url")
+                    safe_sub_url = self.scrubber.scrub_text(str(raw_sub_url)) if raw_sub_url else None
                     stage_and_resolve_deadline(
                         self.settings.vault_db_path,
                         source_artifact_id=str(bundle.artifact_row["artifact_id"]) if bundle.artifact_row else "",
-                        event_name=str(dl.get("event_name") or "Conference Deadline"),
+                        event_name=self.scrubber.scrub_text(str(dl.get("event_name") or "Conference Deadline")),
                         deadline_iso=str(dl["deadline_iso"]),
                         verbatim_quote=self.scrubber.scrub_text(str(dl.get("verbatim_quote") or "")),
-                        timezone_str=str(dl.get("timezone") or "AoE"),
-                        submission_url=dl.get("submission_url"),
+                        timezone_str=self.scrubber.scrub_text(str(dl.get("timezone") or "AoE")),
+                        submission_url=safe_sub_url,
                         deadline_type=dl.get("deadline_type"),
                         conn=conn,
                     )

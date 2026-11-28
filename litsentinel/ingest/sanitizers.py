@@ -88,12 +88,30 @@ CSS_RULE_BLOCK_RE = re.compile(r"([^{}]+)\{([^{}]+)\}", re.DOTALL)
 _HTML_BOILERPLATE_PLAIN_RE = re.compile(
     r"(?i)(?:please\s+view\s+this\s+(?:email|message)\s+in\s+an?\s+html|html[- ]compatible\s+email\s+client|enable\s+html\s+to\s+view)"
 )
+_MD_HTML_TAG_NAMES = frozenset(
+    {
+        "a", "abbr", "address", "area", "article", "aside", "audio", "b", "base", "bdi", "bdo",
+        "blockquote", "body", "br", "button", "canvas", "caption", "cite", "code", "col",
+        "colgroup", "data", "datalist", "dd", "del", "details", "dfn", "dialog", "div", "dl",
+        "dt", "em", "embed", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
+        "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "i", "iframe", "img", "input",
+        "ins", "kbd", "label", "legend", "li", "link", "main", "map", "mark", "math", "meta",
+        "meter", "nav", "noscript", "object", "ol", "optgroup", "option", "output", "p", "param",
+        "picture", "pre", "progress", "q", "rp", "rt", "ruby", "s", "samp", "script", "section",
+        "select", "slot", "small", "source", "span", "strong", "style", "sub", "summary", "sup",
+        "svg", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "time",
+        "title", "tr", "track", "u", "ul", "var", "video", "wbr",
+    }
+)
 _MD_HTML_TAG_RE = re.compile(
-    r"(?i)</?(?:script|style|iframe|img|div|span|p|a|template|noscript|meta|svg|object|embed|form|input|details|summary|section|article|header|footer|table|tr|td|b|i|em|strong|br|hr)\b[^>]*>"
+    r"(?i)</?(?:script|style|iframe|img|div|span|p|a|template|noscript|meta|svg|math|object|embed|form|input|details|summary|section|article|aside|nav|main|header|footer|dialog|slot|table|tr|td|h[1-6]|blockquote|pre|code|ul|ol|li|b|i|em|strong|br|hr)\b[^>]*>"
 )
 _MD_REF_COMMENT_RE = re.compile(r'^\s*\[//\]:\s*#\s*(?:\((.+)\)|"(.+)"|\'(.+)\')\s*$')
+# Protect Markdown autolinks (<https://...>, <user@host>) and identifier-anchored generics (List<Tensor>),
+# NEVER shielding standalone uppercase HTML tags like <STYLE>, <SCRIPT>, <TEMPLATE>, <DIV> (Major-3!)
 _MD_PROTECT_ANGLE_RE = re.compile(
-    r"<((?:https?://|mailto:)[^>\s]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Z][A-Za-z0-9_,\s\[\]]*)>"
+    r"<(?:(?:https?://|mailto:)[^>\s]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>"
+    r"|(?<=[A-Za-z0-9_])<[A-Z][A-Za-z0-9_,\s\[\]]*>"
 )
 
 CTYPE_TO_EXT: dict[str, str] = {
@@ -175,11 +193,11 @@ def _strip_css_at_rule_blocks(css_text: str) -> str:
 
 def _extract_hidden_css_selectors(
     css_text: str,
-) -> tuple[list[frozenset[str]], set[str], set[str]]:
-    """Parse top-level <style> rules returning compound class-sets, exact IDs, and standalone tags (2C!)."""
+) -> tuple[list[tuple[str | None, frozenset[str]]], set[tuple[str | None, str, frozenset[str]]], set[str]]:
+    """Parse top-level <style> rules returning (optional_tag, class_set), (optional_tag, id, class_set), and tags (2C & Major-3!)."""
     top_level_css = _strip_css_at_rule_blocks(css_text)
-    hidden_class_sets: list[frozenset[str]] = []
-    hidden_ids: set[str] = set()
+    hidden_class_rules: list[tuple[str | None, frozenset[str]]] = []
+    hidden_id_rules: set[tuple[str | None, str, frozenset[str]]] = set()
     hidden_tags: set[str] = set()
 
     for selector_group, declarations in CSS_RULE_BLOCK_RE.findall(top_level_css):
@@ -196,17 +214,24 @@ def _extract_hidden_css_selectors(
             if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", sel):
                 hidden_tags.add(sel.lower())
                 continue
-            # Standalone #id selector
-            if re.fullmatch(r"#[a-zA-Z0-9_-]+", sel):
-                hidden_ids.add(sel[1:].lower())
+            # #id selector with optional leading tag qualifier and optional class qualifiers (e.g. #trap, p#trap, div#trap.sneaky)
+            m_id = re.fullmatch(r"([a-zA-Z][a-zA-Z0-9_-]*)?#([a-zA-Z0-9_-]+)((?:\.[a-zA-Z0-9_-]+)*)", sel)
+            if m_id:
+                req_tag = m_id.group(1).lower() if m_id.group(1) else None
+                req_id = m_id.group(2).lower()
+                req_cls = frozenset(c.lower() for c in (m_id.group(3) or "").split(".") if c)
+                hidden_id_rules.add((req_tag, req_id, req_cls))
                 continue
-            # Simple or compound class selector (.hidden or .card.is-hidden -> require ALL classes!)
-            if re.fullmatch(r"(?:\.[a-zA-Z0-9_-]+)+", sel):
-                cls_set = frozenset(c.lower() for c in sel.split(".") if c)
-                if cls_set and cls_set not in hidden_class_sets:
-                    hidden_class_sets.append(cls_set)
+            # Simple, compound, or tag-qualified class selector (.hidden, .card.is-hidden, div.sneaky, span.a.b)
+            m_cls = re.fullmatch(r"([a-zA-Z][a-zA-Z0-9_-]*)?((?:\.[a-zA-Z0-9_-]+)+)", sel)
+            if m_cls:
+                req_tag = m_cls.group(1).lower() if m_cls.group(1) else None
+                cls_set = frozenset(c.lower() for c in m_cls.group(2).split(".") if c)
+                rule = (req_tag, cls_set)
+                if cls_set and rule not in hidden_class_rules:
+                    hidden_class_rules.append(rule)
 
-    return hidden_class_sets, hidden_ids, hidden_tags
+    return hidden_class_rules, hidden_id_rules, hidden_tags
 
 
 def _tuple_rgb_to_luminance(color: Any) -> float:
@@ -732,7 +757,8 @@ def parse_pdf_file(path: Path) -> dict[str, Any]:
                 else:
                     raw_fg_color = item.get("color")
                     fg_lum = bg_lum if raw_fg_color is None else _tuple_rgb_to_luminance(raw_fg_color)
-                if abs(fg_lum - bg_lum) < 15.0:
+                # Effective composited contrast accounts for low-alpha text (e.g. ca 0.06, Low-3!)
+                if (opacity * abs(fg_lum - bg_lum)) < 15.0:
                     clean_h, u_flags, u_hid = strip_invisible_unicode(raw_txt.strip(), location=loc)
                     for u in u_flags:
                         _record_hidden(u)
@@ -884,14 +910,14 @@ def parse_html_content(html_text: str, *, location_prefix: str = "html") -> dict
             )
         comment.extract()
 
-    # 2. Extract top-level CSS-hidden compound class-sets / IDs / tags BEFORE decomposing <style> (2C!)
-    hidden_class_sets: list[frozenset[str]] = []
-    hidden_ids: set[str] = set()
+    # 2. Extract top-level CSS-hidden class/ID/tag rules (incl. tag-qualified div.sneaky / p#trap) BEFORE decomposing <style>
+    hidden_class_rules: list[tuple[str | None, frozenset[str]]] = []
+    hidden_id_rules: set[tuple[str | None, str, frozenset[str]]] = set()
     hidden_tags: set[str] = set()
     for style_tag in soup.find_all("style"):
-        hcs, hi, ht = _extract_hidden_css_selectors(style_tag.get_text("\n"))
-        hidden_class_sets.extend(hcs)
-        hidden_ids.update(hi)
+        hcr, hir, ht = _extract_hidden_css_selectors(style_tag.get_text("\n"))
+        hidden_class_rules.extend(hcr)
+        hidden_id_rules.update(hir)
         hidden_tags.update(ht)
         style_tag.decompose()
 
@@ -959,17 +985,25 @@ def parse_html_content(html_text: str, *, location_prefix: str = "html") -> dict
             continue
 
         style_val = str(tag.get("style") or "")
+        tag_name = str(tag.name or "").lower()
         raw_classes = tag.get("class") or []
         tag_classes = {str(c).lower() for c in (raw_classes if isinstance(raw_classes, list) else [raw_classes])}
         tag_id = str(tag.get("id") or "").lower()
-        class_hidden = any(cls_set.issubset(tag_classes) for cls_set in hidden_class_sets)
+        class_hidden = any(
+            (req_tag is None or req_tag == tag_name) and cls_set.issubset(tag_classes)
+            for req_tag, cls_set in hidden_class_rules
+        )
+        id_hidden = bool(tag_id) and any(
+            (req_tag is None or req_tag == tag_name) and req_id == tag_id and req_cls.issubset(tag_classes)
+            for req_tag, req_id, req_cls in hidden_id_rules
+        )
         is_hidden = (
             tag.has_attr("hidden")
             or _is_hidden_css(style_val)
             or str(tag.get("aria-hidden", "")).lower() == "true"
             or class_hidden
-            or (bool(tag_id) and tag_id in hidden_ids)
-            or (str(tag.name or "").lower() in hidden_tags)
+            or id_hidden
+            or (tag_name in hidden_tags)
         )
         if is_hidden:
             hidden_txt = tag.get_text(" ", strip=True)
@@ -1410,8 +1444,13 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
             protected_map: dict[str, str] = {}
 
             def _protect_angle(match: re.Match[str]) -> str:
+                raw = match.group(0)
+                inner = raw[1:-1].strip()
+                first_word = inner.split()[0].lower() if inner else ""
+                if first_word in _MD_HTML_TAG_NAMES:
+                    return raw
                 tok = f"__LITSENTINEL_ANGLE_{len(protected_map)}__"
-                protected_map[tok] = match.group(0)
+                protected_map[tok] = raw
                 return tok
 
             shielded = _MD_PROTECT_ANGLE_RE.sub(_protect_angle, turns_text)

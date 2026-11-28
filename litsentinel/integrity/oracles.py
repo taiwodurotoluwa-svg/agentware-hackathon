@@ -65,6 +65,7 @@ CREATE INDEX IF NOT EXISTS idx_retractions_author
 """
 
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+_TITLE_PREFIX_RE = re.compile(r"^(?:retracted|withdrawn)\s*:\s*", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _AUTHOR_NOISE_RE = re.compile(r"\b(?:et\s+al\.?|jr\.?|sr\.?|ii|iii|iv|phd|md|prof\.?|dr\.?)\b", re.IGNORECASE)
@@ -219,6 +220,25 @@ def assert_trusted_oracle_verdict(verdict: Any) -> OracleVerdict:
     return verdict
 
 
+def verdict_matches_paper(
+    verdict: OracleVerdict,
+    *,
+    paper_doi: str | None,
+    paper_title: str | None,
+) -> bool:
+    """F-04 confused-deputy guard: confirm an OracleVerdict actually identifies the target paper."""
+    p_doi = normalize_doi(paper_doi)
+    v_doi = normalize_doi(verdict.doi)
+    if p_doi and v_doi:
+        return p_doi == v_doi
+
+    p_title = normalize_title(_TITLE_PREFIX_RE.sub("", paper_title or ""))
+    v_title = normalize_title(_TITLE_PREFIX_RE.sub("", verdict.title or ""))
+    if p_title and v_title:
+        return p_title == v_title or _title_token_jaccard(p_title, v_title, min_tokens=3) >= 0.72
+    return False
+
+
 def _apply_oracle_retraction_status_on_conn(
     conn: sqlite3.Connection,
     paper_id: str,
@@ -226,11 +246,17 @@ def _apply_oracle_retraction_status_on_conn(
 ) -> bool:
     norm_doi = normalize_doi(trusted.doi)
     row = conn.execute(
-        "SELECT retraction_status, verification_confidence FROM papers WHERE paper_id = ?",
+        "SELECT doi, title, retraction_status, verification_confidence FROM papers WHERE paper_id = ?",
         (paper_id,),
     ).fetchone()
     if row is None:
         return False
+
+    if not verdict_matches_paper(trusted, paper_doi=row["doi"], paper_title=row["title"]):
+        raise UntrustedProvenanceError(
+            f"Zero-Trust Oracle Provenance violation: verdict ({trusted.doi or trusted.title!r}) "
+            f"does not match target paper '{paper_id}' ({row['doi'] or row['title']!r})"
+        )
 
     cur_status = str(row["retraction_status"] or "UNKNOWN")
     cur_conf = str(row["verification_confidence"] or "unverified")

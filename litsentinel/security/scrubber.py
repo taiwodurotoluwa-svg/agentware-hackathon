@@ -14,11 +14,14 @@ SECRET_ENV_HINTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "AUTH", "CRE
 # and trailing '-' characters never bypass redaction.
 TOKEN_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_\-]{20,}(?![A-Za-z0-9_\-])"), "[REDACTED_SECRET]"),
-    (re.compile(r"(?<![A-Za-z0-9])gsk_[0-9A-Za-z]{20,}(?![A-Za-z0-9])"), "[REDACTED_SECRET]"),
+    (re.compile(r"(?<![A-Za-z0-9])gsk_[0-9A-Za-z_]{20,}(?![A-Za-z0-9_])"), "[REDACTED_SECRET]"),
     (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{20,}(?![A-Za-z0-9_\-])"), "[REDACTED_SECRET]"),
     (re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"), "[REDACTED_SECRET]"),
+    (re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{22,}(?![A-Za-z0-9_])"), "[REDACTED_SECRET]"),
     (re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"), "[REDACTED_SECRET]"),
     (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"), "[REDACTED_SECRET]"),
+    (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"), "[REDACTED_SECRET]"),
+    (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"), "[REDACTED_SECRET]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"), r"\1[REDACTED_SECRET]"),
 )
 

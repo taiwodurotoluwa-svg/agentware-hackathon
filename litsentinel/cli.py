@@ -228,6 +228,9 @@ def kill(
             console.print("[bold red]EMERGENCY KILL SWITCH EXECUTED[/bold red]")
             console.print_json(json.dumps(tomb, indent=2))
             return
+        if 400 <= resp.status_code < 500:
+            console.print(f"[red]Kill request rejected (HTTP {resp.status_code}): {resp.text}[/red]")
+            raise typer.Exit(code=1)
         cfg.kill_switch_file.write_text(f"cli:{mode}:{reason}:{utc_now_iso()}\n", encoding="utf-8")
         console.print(f"[yellow]API returned HTTP {resp.status_code}: {resp.text} (sentinel .KILL_SWITCH latched).[/yellow]")
     except httpx.HTTPError:

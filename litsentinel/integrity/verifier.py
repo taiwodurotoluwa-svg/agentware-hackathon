@@ -52,6 +52,19 @@ _POLARITY_TOKENS = frozenset(
     }
 )
 _NEGATION_PREFIXES = ("non", "un", "in", "im", "ir", "dis", "de")
+_HYPHEN_NEG_PREFIX_RE = re.compile(r"(?:^|[^a-z0-9])(?:non|un|in|im|ir|il|dis|anti)-$")
+_NEGATION_POLARITY_TOKENS = frozenset(
+    {
+        "not", "no", "non", "never", "none", "neither", "nor", "nothing", "nowhere",
+        "without", "cannot", "cant", "can't", "dont", "don't", "doesnt", "doesn't",
+        "didnt", "didn't", "wont", "won't", "isnt", "isn't", "arent", "aren't",
+        "wasnt", "wasn't", "werent", "weren't", "failed", "fails", "fail", "failing",
+        "unable", "lack", "lacks", "lacking", "absent", "absence", "denied", "refuted",
+        "contradicts", "contradicted", "inconsistent", "unconfirmed", "unreproducible",
+        "irreproducible", "insignificant", "ineffective", "uncorrelated", "unsafe",
+        "invalid", "false", "zero", "incorrect", "unlikely",
+    }
+)
 
 _CONTRADICTION_PATTERNS = tuple(
     re.compile(pat, re.IGNORECASE)
@@ -274,6 +287,79 @@ def _window_passes_integrity_guards(q_tokens: list[str], window: list[str]) -> t
     return True, ratio
 
 
+def _find_bounded_exact_match(haystack: str, needle: str) -> int:
+    """Find an exact normalized substring respecting left/right token, sign, and negation-prefix boundaries (Major-4!)."""
+    if not haystack or not needle:
+        return -1
+    start = 0
+    n_len = len(needle)
+    h_len = len(haystack)
+    while True:
+        pos = haystack.find(needle, start)
+        if pos < 0:
+            return -1
+        left_ok = True
+        if pos > 0:
+            prev_ch = haystack[pos - 1]
+            if needle[0].isalnum() and prev_ch.isalnum():
+                left_ok = False
+            elif needle[0].isdigit() and prev_ch in "+-<>≤≥≠=":
+                left_ok = False
+            elif prev_ch == "-" and _HYPHEN_NEG_PREFIX_RE.search(haystack[:pos]):
+                left_ok = False
+        right_ok = True
+        end = pos + n_len
+        if end < h_len:
+            next_ch = haystack[end]
+            if needle[-1].isalnum() and next_ch.isalnum():
+                right_ok = False
+            elif needle[-1].isdigit() and next_ch == "." and end + 1 < h_len and haystack[end + 1].isdigit():
+                right_ok = False
+        if left_ok and right_ok:
+            return pos
+        start = pos + 1
+
+
+def _claim_text_consistent_with_quote(claim_text: str, verbatim_quote: str) -> tuple[bool, str]:
+    """Ensure LLM-authored claim_text does not fabricate numbers, operators, polarity, or relation cues absent from verbatim_quote."""
+    norm_claim = normalize_quote_text(claim_text)
+    norm_quote = normalize_quote_text(verbatim_quote)
+    if not norm_claim or norm_claim == norm_quote:
+        return True, ""
+
+    c_tokens = _QUOTE_TOKEN_RE.findall(norm_claim)
+    q_tokens = _QUOTE_TOKEN_RE.findall(norm_quote)
+
+    if set(_extract_numeric_tokens(c_tokens)) - set(_extract_numeric_tokens(q_tokens)):
+        return False, "claim_text_introduces_unverified_numbers"
+    if set(_extract_operator_tokens(c_tokens)) - set(_extract_operator_tokens(q_tokens)):
+        return False, "claim_text_introduces_unverified_operators"
+
+    c_pol = set(_extract_polarity_tokens(c_tokens))
+    q_pol = set(_extract_polarity_tokens(q_tokens))
+    if c_pol - q_pol:
+        return False, "claim_text_introduces_unverified_polarity"
+    if (q_pol & _NEGATION_POLARITY_TOKENS) - c_pol:
+        return False, "claim_text_drops_source_negation"
+
+    for pat_group, reason in (
+        (_CONTRADICTION_PATTERNS, "claim_text_introduces_contradiction_cue"),
+        (_SUPERSEDE_PATTERNS, "claim_text_introduces_supersede_cue"),
+        (_CONFIRM_PATTERNS, "claim_text_introduces_confirm_cue"),
+    ):
+        if any(p.search(claim_text) for p in pat_group) and not any(p.search(verbatim_quote) for p in pat_group):
+            return False, reason
+
+    c_words = set(_tokenize_words(claim_text, filter_stopwords=True))
+    q_words = set(_tokenize_words(verbatim_quote, filter_stopwords=True))
+    if c_words:
+        min_overlap = 1 if len(c_words) <= 2 else 2
+        if len(c_words & q_words) < min_overlap:
+            return False, "claim_text_unrelated_to_verbatim_quote"
+
+    return True, ""
+
+
 @dataclass(frozen=True)
 class QuoteVerificationResult:
     verified: bool
@@ -312,7 +398,7 @@ class QuoteVerifier:
             for page in page_list
         ]
         for pno, norm_page in norm_pages:
-            if norm_quote in norm_page:
+            if _find_bounded_exact_match(norm_page, norm_quote) >= 0:
                 return QuoteVerificationResult(
                     verified=True,
                     matched_page=pno,
@@ -325,7 +411,10 @@ class QuoteVerifier:
             pno_start, text_a = norm_pages[idx]
             _pno_next, text_b = norm_pages[idx + 1]
             pair_raw = f"{page_list[idx].get('text', '')}\n{page_list[idx + 1].get('text', '')}"
-            if norm_quote in normalize_quote_text(pair_raw) or norm_quote in f"{text_a} {text_b}":
+            if (
+                _find_bounded_exact_match(normalize_quote_text(pair_raw), norm_quote) >= 0
+                or _find_bounded_exact_match(f"{text_a} {text_b}", norm_quote) >= 0
+            ):
                 return QuoteVerificationResult(
                     verified=True,
                     matched_page=pno_start,
@@ -346,7 +435,7 @@ class QuoteVerifier:
                 cursor += len(txt)
                 offsets.append((start_off, cursor, pno))
             joined_pages = "".join(pieces)
-            pos = joined_pages.find(norm_quote)
+            pos = _find_bounded_exact_match(joined_pages, norm_quote)
             if pos >= 0:
                 matched_pno = norm_pages[0][0]
                 for start_off, end_off, pno in offsets:
@@ -362,7 +451,7 @@ class QuoteVerifier:
 
         if full_text:
             combined = normalize_quote_text(full_text)
-            if norm_quote in combined:
+            if _find_bounded_exact_match(combined, norm_quote) >= 0:
                 return QuoteVerificationResult(
                     verified=True,
                     matched_page=norm_pages[0][0] if norm_pages else 1,
@@ -413,6 +502,9 @@ class QuoteVerifier:
 
                 found_exact = False
                 for start in sorted(candidate_starts):
+                    # Guard against dropping a hyphenated negation prefix ("non-significant" -> "significant")
+                    if start > 0 and p_tokens[start - 1] == "non":
+                        continue
                     for wlen in win_lengths:
                         end = start + wlen
                         if end > len(p_tokens):
@@ -456,8 +548,19 @@ class QuoteVerifier:
         rejected: list[dict[str, Any]] = []
         for claim in claims:
             quote = str(claim.get("verbatim_quote") or "")
+            claim_text = str(claim.get("claim_text") or "")
             res = self.verify_quote(quote, pages=pages, full_text=full_text)
             if res.verified:
+                consistent, inconsistency_reason = _claim_text_consistent_with_quote(claim_text, quote)
+                if not consistent:
+                    rejected.append(
+                        {
+                            "claim_text": claim_text,
+                            "verbatim_quote": quote[:200],
+                            "rejection_reason": inconsistency_reason,
+                        }
+                    )
+                    continue
                 enriched = dict(claim)
                 enriched["verified"] = True
                 if res.matched_page is not None:
@@ -466,7 +569,7 @@ class QuoteVerifier:
             else:
                 rejected.append(
                     {
-                        "claim_text": str(claim.get("claim_text") or ""),
+                        "claim_text": claim_text,
                         "verbatim_quote": quote[:200],
                         "rejection_reason": res.reason,
                     }

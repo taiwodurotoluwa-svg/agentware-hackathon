@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -251,6 +252,11 @@ def create_app(
         detail = scrubber.scrub_obj(exc.detail)
         return JSONResponse(status_code=exc.status_code, content={"detail": detail})
 
+    @app.exception_handler(RequestValidationError)
+    async def scrubbed_validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        detail = scrubber.scrub_obj(exc.errors())
+        return JSONResponse(status_code=422, content={"detail": detail})
+
     @app.exception_handler(Exception)
     async def scrubbed_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
         safe_msg = scrubber.scrub_text(str(exc))
@@ -330,10 +336,10 @@ def create_app(
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
         _validate_upload_magic(ext, content)
-        # Guard active-run check & atomic file placement under app.state.run_lock (3.5)
+        # Guard active-run & in-flight kill sequence under app.state.run_lock (3.5 & Blocker-3!)
         async with app.state.run_lock:
-            if kill_coordinator.active_run_id is not None:
-                raise HTTPException(status_code=409, detail="Cannot upload while a patrol is RUNNING")
+            if kill_coordinator.active_run_id is not None or kill_coordinator.is_killing:
+                raise HTTPException(status_code=409, detail="Cannot upload while a patrol or kill sequence is active")
 
             target_inbox = (
                 cfg.live_inbox_root
@@ -363,10 +369,10 @@ def create_app(
                     status_code=423,
                     detail="Kill Switch is latched. Call POST /api/v1/kill/reset before starting a patrol.",
                 )
-            if kill_coordinator.active_run_id is not None:
+            if kill_coordinator.active_run_id is not None or kill_coordinator.is_killing:
                 raise HTTPException(
                     status_code=409,
-                    detail=f"Patrol '{kill_coordinator.active_run_id}' is already RUNNING",
+                    detail=f"Patrol '{kill_coordinator.active_run_id or 'kill_in_progress'}' is already RUNNING or finalizing kill",
                 )
 
             if payload.fresh:
@@ -449,10 +455,10 @@ def create_app(
                     status_code=423,
                     detail="Kill Switch is latched. Call POST /api/v1/kill/reset before resuming.",
                 )
-            if kill_coordinator.active_run_id is not None:
+            if kill_coordinator.active_run_id is not None or kill_coordinator.is_killing:
                 raise HTTPException(
                     status_code=409,
-                    detail=f"Patrol '{kill_coordinator.active_run_id}' is already RUNNING",
+                    detail=f"Patrol '{kill_coordinator.active_run_id or 'kill_in_progress'}' is already RUNNING or finalizing kill",
                 )
 
             run_row = control_store.get_run(run_id)
@@ -592,7 +598,7 @@ def create_app(
     async def get_latest_digest() -> dict[str, Any]:
         digest_json = cfg.digest_dir / "latest.json"
         if not digest_json.exists():
-            return {
+            digest_obj: dict[str, Any] = {
                 "generated_at": None,
                 "counts": vault_store.counts(),
                 "integrity_alerts": [],
@@ -601,10 +607,23 @@ def create_app(
                 "deadlines": [],
                 "quarantine_summary": [],
                 "sections": [],
-                "cost_summary": {"estimated_cost_usd": 0.0},
+                "cost_summary": {"estimated_cost_usd": 0.0, "provider": "deterministic-offline"},
                 "raw_markdown": "",
             }
-        return scrubber.scrub_obj(json.loads(digest_json.read_text(encoding="utf-8")))
+        else:
+            digest_obj = json.loads(digest_json.read_text(encoding="utf-8"))
+        # Overlay actual spend/provider from control.db:runs at read time without perturbing deterministic manifest on disk (Low-4!)
+        latest_runs, _ = control_store.list_runs(limit=1, offset=0)
+        if latest_runs:
+            lr = latest_runs[0]
+            digest_obj["cost_summary"] = {
+                "run_id": lr.get("run_id"),
+                "provider": lr.get("provider_used") or "deterministic-offline",
+                "estimated_cost_usd": float(lr.get("cost_usd") or 0.0),
+                "tokens_used": int(lr.get("tokens_used") or 0),
+                "llm_calls_used": int(lr.get("llm_calls_used") or 0),
+            }
+        return scrubber.scrub_obj(digest_obj)
 
     @app.get("/api/v1/vault/export/{target}")
     async def export_vault_file(target: str) -> Any:
@@ -672,12 +691,13 @@ def create_app(
                     exec_path_rel = to_posix_rel(out_file, cfg.project_root)
 
                 elif tool_name == "delete_vault_record":
-                    if kill_coordinator.active_run_id is not None:
+                    if kill_coordinator.active_run_id is not None or kill_coordinator.is_killing:
                         raise HTTPException(
                             status_code=409,
                             detail=(
                                 f"Cannot execute delete_vault_record while patrol "
-                                f"'{kill_coordinator.active_run_id}' is RUNNING (would break Mode 2 rollback atomicity)"
+                                f"'{kill_coordinator.active_run_id or 'kill_in_progress'}' is RUNNING or finalizing kill "
+                                "(would break Mode 2 rollback atomicity)"
                             ),
                         )
                     raw_citekey = str((appr.get("payload") or {}).get("citekey", "")).strip()
@@ -765,8 +785,8 @@ def create_app(
         _client: str = Depends(require_json_csrf),
     ) -> dict[str, Any]:
         async with app.state.run_lock:
-            if kill_coordinator.active_run_id is not None:
-                raise HTTPException(status_code=409, detail="Cannot reset sandbox while a patrol is RUNNING")
+            if kill_coordinator.active_run_id is not None or kill_coordinator.is_killing:
+                raise HTTPException(status_code=409, detail="Cannot reset sandbox while a patrol or kill sequence is active")
             if cfg.live_server_mode or vault_store.has_live_artifacts():
                 raise HTTPException(
                     status_code=409,

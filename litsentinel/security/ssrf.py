@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
 import random
 import socket
 import ssl
@@ -470,14 +471,22 @@ class SafeHttpFetcher:
         max_redirects: int = MAX_REDIRECT_HOPS,
         allowed_ports: frozenset[int] = ALLOWED_PORTS,
         transport: httpx.AsyncBaseTransport | None = None,
-        user_agent: str = "LitSentinel/0.1 (Agentware 2026 Research Integrity Agent)",
+        user_agent: str | None = None,
     ) -> None:
         self.policy = policy
         self.timeout_sec = timeout_sec
         self.max_bytes = max_bytes
         self.max_redirects = max_redirects
         self.allowed_ports = allowed_ports
-        self.user_agent = user_agent
+        if user_agent is None:
+            mailto = (os.getenv("LITSENTINEL_MAILTO") or "").replace("\r", "").replace("\n", "").strip()
+            self.user_agent = (
+                f"LitSentinel/0.1 (Agentware 2026 Research Integrity Agent; mailto:{mailto})"
+                if mailto
+                else "LitSentinel/0.1 (Agentware 2026 Research Integrity Agent)"
+            )
+        else:
+            self.user_agent = user_agent
         self._owns_transport = transport is None
         self._transport: httpx.AsyncBaseTransport = (
             SSRFAsyncTransport() if transport is None else _BorrowedTransport(transport)

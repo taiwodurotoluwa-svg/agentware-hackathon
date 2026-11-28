@@ -205,22 +205,31 @@ class KillCoordinator:
             self._active_llm_calls_used = llm_calls_used
         self._active_item_label = current_item
 
-    def detach_run(self, run_id: str) -> None:
-        if self._active_run_id == run_id:
-            watcher = self._sentinel_watcher_task
-            self._sentinel_watcher_task = None
-            if watcher is not None and not watcher.done():
-                try:
-                    if watcher is not asyncio.current_task():
-                        watcher.cancel()
-                except RuntimeError:
+    def _clear_active_state(self, run_id: str | None) -> None:
+        """Unconditionally clear live run tracking state once patrol or kill finalization completes."""
+        if run_id is not None and self._active_run_id != run_id:
+            return
+        watcher = self._sentinel_watcher_task
+        self._sentinel_watcher_task = None
+        if watcher is not None and not watcher.done():
+            try:
+                if watcher is not asyncio.current_task():
                     watcher.cancel()
-            self._active_run_id = None
-            self._active_task = None
-            self._active_audit = None
-            self._active_llm_calls_used = 0
-            self._active_item_label = None
-            self._active_snapshot_path = None
+            except RuntimeError:
+                watcher.cancel()
+        self._active_run_id = None
+        self._active_task = None
+        self._active_audit = None
+        self._active_budget = BudgetSnapshot()
+        self._active_llm_calls_used = 0
+        self._active_item_label = None
+        self._active_snapshot_path = None
+
+    def detach_run(self, run_id: str) -> None:
+        """Detach active run on normal completion; preserve live context while kill finalization owns it (Blocker-3!)."""
+        if self._kill_in_progress:
+            return
+        self._clear_active_state(run_id)
 
     def assert_alive(self) -> None:
         """Sub-millisecond check called before every item, LLM call, tool call, and SQLite commit."""
@@ -386,6 +395,10 @@ class KillCoordinator:
                     explicit_run_id=(run_id is not None),
                 )
             finally:
+                if target_run_id:
+                    self._clear_active_state(target_run_id)
+                elif active_id and (self._active_task is None or self._active_task.done()):
+                    self._clear_active_state(active_id)
                 self._kill_in_progress = False
 
     async def finalize_external_kill(
@@ -430,6 +443,7 @@ class KillCoordinator:
                     explicit_run_id=True,
                 )
             finally:
+                self._clear_active_state(run_id)
                 self._kill_in_progress = False
 
     def _terminate_worker_safe(self) -> bool:
@@ -624,6 +638,6 @@ class KillCoordinator:
                 pass
 
         if target_run_id:
-            self.detach_run(target_run_id)
+            self._clear_active_state(target_run_id)
 
         return tombstone
