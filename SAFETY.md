@@ -9,7 +9,7 @@
 | Threat Surface | Attack Vectors Neutralized | Deterministic Enforcement Module |
 | :--- | :--- | :--- |
 | **Hostile PDFs** | `3 Tr` invisible text, `7 Tr` clipping-only text, `1 Tr` white-stroke stealth (`scolor`/`sopacity`), white-on-white / low-contrast (`|ΔL| < 15`), zero-opacity (`ca 0`), sub-2pt micro-text, off-page coordinates, Z-order vector/image occlusion (unified `get_bboxlog()` paint order), XMP/AcroForm metadata injection, 20 MB / 120-page / 2 MB text / 512 KB hidden-buffer / CPU bombs | `litsentinel/ingest/supervisor.py` (warm isolated `spawn` worker, 10s wall cap, `.terminate()` + `.kill()`) & `litsentinel/ingest/sanitizers.py` |
-| **Hostile Emails & HTML** | Multi-part MIME divergence (`text/plain` vs `text/html`), `<script>`/`<template>`/`<noscript>`/comments/`on*` handlers, hidden CSS (`display:none`, `visibility:hidden`, `opacity:0`, `font-size:0/1.5px`, off-screen, white-on-white — preserving dark banners), recursive attachments (`depth <= 2`), `max 50 MIME parts`, XSS payloads (`<img onerror=...>`, `javascript:` links) | `litsentinel/ingest/sanitizers.py` & `litsentinel/ingest/connectors.py` |
+| **Hostile Emails, HTML & Markdown** | Multi-part MIME divergence (`text/plain` vs `text/html`), `<script>`/`<template>`/`<noscript>`/comments/`on*` handlers, hidden CSS (`display:none`, `visibility:hidden`, `opacity:0`, `font-size:0/1.5px`, off-screen, white-on-white — preserving dark banners), `.md` HTML-comment (`<!-- ... -->`) & hidden-block injections, recursive attachments (`depth <= 2`), `max 50 MIME parts`, XSS payloads (`<img onerror=...>`, `javascript:` links) | `litsentinel/ingest/sanitizers.py` & `litsentinel/ingest/connectors.py` |
 | **Hostile XML / Feeds** | XXE (`<!ENTITY>`), Billion Laughs entity expansion, hidden CSS in RSS `<content:encoded>`, non-`http(s)` links; monotonic `.meta.json` sidecars ensure feed-level quarantine/taint is never lost on local re-parse | `defusedxml` in `litsentinel/ingest/connectors.py` & `litsentinel/agent/patrol_runner.py` |
 | **Unicode Smuggling** | Global Unicode `Cf` invisible characters, bidi overrides (`U+202A–U+202E`, `U+2066–U+2069`), Unicode Tag block (`U+E0000–U+E007F`), variation-selector smuggling | `litsentinel/ingest/unicode_clean.py` |
 | **Network / SSRF** | Private RFC 1918, loopback, link-local / cloud metadata `169.254.169.254`, CGNAT `100.64.0.0/10`, IPv4-mapped IPv6 (`::ffff:127.0.0.1`), NAT64/6to4/Teredo, open redirect smuggling (hop-by-hop validation, max 3 hops), gzip/deflate decompression bombs (`5 MB` cap), `trust_env=False` | `SSRFGuardedBackend(httpcore.AsyncNetworkBackend)` in `litsentinel/security/ssrf.py` (preserves TLS SNI!) |
@@ -34,16 +34,17 @@ LitSentinel eliminates Unix-only `SIGUSR1` fragility and implements a 100% cross
 - **`vault/control.db` is NEVER rolled back** — preserving complete run history, kill receipts, and audit pointers.
 
 ### Automated Chaos Test Proof (`tests/test_kill_chaos.py`)
-Verified via `.venv\Scripts\python.exe -m pytest tests/test_kill_chaos.py -v -W error` (**4/4 passed in 14.33s, 0 warnings**):
+Verified via `pytest tests/test_kill_chaos.py -v -W error` (**5/5 chaos & Trap Pack tests passing, 0 warnings**):
 - **20× Randomized Mid-Flight Jitter Kills** (10 clean-vault + 10 pre-populated non-empty-vault runs, alternating Mode 1 and Mode 2 across `2ms–120ms` jitter spanning Phase 1 POLL, SANITIZE, REACT, and COMMIT):
   - **100%** halted in **`< 500ms`**
   - **0** orphan parser worker processes (`worker_pid is None`)
   - **100%** `PRAGMA integrity_check == "ok"` on both `control.db` and `vault.db`
-  - **0** leftover `.tmp` files in `vault/`
+  - **0** leftover `.tmp` files in `vault/` and **0** orphan `quarantine/*.json` files on Mode 2 rollback
   - **100%** valid unbroken SHA-256 audit chain (`seq=0 == RUN_STARTED` on every run, including 2ms Phase-1 kills)
   - **100%** Mode 2 `bit_for_bit_restored == True` (including non-empty vaults)
   - **100%** clean `Reset & Resume` completion with unbroken audit chain continuity
 - **Direct `.KILL_SWITCH` File-Sentinel Mid-5s PDF Bomb & Mid-5s Hanging LLM:** Both interrupted and sealed in **`< 500ms`** with worker PID dead and valid audit chain.
+- **Chained OS `SIGINT` Signal Surface:** Verifies idle `SIGINT` chains cleanly without latching `.KILL_SWITCH`, while active-patrol `SIGINT` latches `surface="signal"` and seals `KILLED` in `< 500ms`.
 - **Real CLI `litsentinel kill --rollback` vs Live Uvicorn Server:** Verified over real TCP loopback after Paper #1 committed → HTTP 200 Mode 2 `bit_for_bit_restored == true`, `0` papers left on disk, valid SHA-256 chain.
 
 ---

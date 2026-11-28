@@ -61,7 +61,7 @@ python -m litsentinel demo --fresh               # launches Mission Control on h
 python -m litsentinel demo --fresh --no-serve    # runs full 9-fixture unattended patrol in ~2s
 python -m litsentinel audit verify               # cryptographically verifies SHA-256 audit chain
 python scripts/run_trap_pack.py --use-sandbox    # unattended adversarial Trap Pack evaluation
-pytest -v -W error                               # runs full 56-test suite (incl. 20x Kill-Switch Chaos!)
+pytest -v -W error                               # runs full 57-test suite (incl. 20x Kill-Switch Chaos!)
 python scripts/verify_submission.py              # secret scan + dual --fresh reproducibility check
 ```
 

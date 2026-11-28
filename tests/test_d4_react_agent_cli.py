@@ -20,7 +20,7 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-import fitz
+import pymupdf as fitz
 import httpx
 import pytest
 from typer.testing import CliRunner

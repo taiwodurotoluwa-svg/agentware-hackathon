@@ -7,26 +7,25 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Minimal OS libs for PyMuPDF + healthcheck
+# Minimal OS certs + non-root user created BEFORE copying app files (avoids extra chown OverlayFS layer)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash litsentinel
 
 COPY requirements.txt ./
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-COPY . .
+COPY --chown=litsentinel:litsentinel . .
 
-# Create runtime directories and switch to non-root user
-RUN useradd --create-home --shell /bin/bash litsentinel \
-    && mkdir -p /app/vault /app/audit /app/quarantine /app/inbox \
-    && chown -R litsentinel:litsentinel /app
+RUN mkdir -p /app/vault /app/audit /app/quarantine /app/inbox \
+    && chown -R litsentinel:litsentinel /app/vault /app/audit /app/quarantine /app/inbox
 
 USER litsentinel
 
 EXPOSE 8000
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+    CMD python -c "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"
 
 CMD ["python", "-m", "litsentinel", "demo", "--sandbox", "--host", "0.0.0.0", "--port", "8000"]

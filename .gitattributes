@@ -1,0 +1,9 @@
+# Normalize text line endings cleanly across Windows, macOS, Linux & Docker
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.db binary
+*.pdf binary
+*.png binary
+*.jpg binary
+*.woff2 binary

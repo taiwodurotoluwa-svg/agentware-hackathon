@@ -15,6 +15,8 @@ reviews/
 *_review.txt
 vault/
 quarantine/
+inbox/
+sandbox_inbox/uploads/
 audit/run_*.jsonl
 audit/archived/
 .KILL_SWITCH

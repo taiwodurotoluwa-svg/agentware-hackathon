@@ -85,6 +85,7 @@ ALLOWED_UPLOAD_EXTS: dict[str, str] = {
     ".html": "webpage",
     ".htm": "webpage",
     ".txt": "transcript",
+    ".md": "transcript",
     ".vtt": "transcript",
     ".srt": "transcript",
     ".json": "transcript",
@@ -123,7 +124,7 @@ def _strip_crlf(text: str) -> str:
 def _validate_upload_magic(ext: str, content: bytes) -> None:
     if ext == ".pdf" and not content.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="Invalid PDF header (missing %PDF- magic bytes)")
-    if ext in {".txt", ".vtt", ".srt", ".json", ".html", ".htm"}:
+    if ext in {".txt", ".md", ".vtt", ".srt", ".json", ".html", ".htm"}:
         try:
             # Incremental decoder avoids splitting multi-byte UTF-8 chars across the 4096-byte boundary (2F!)
             decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
