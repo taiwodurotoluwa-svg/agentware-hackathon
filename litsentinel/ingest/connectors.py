@@ -39,6 +39,7 @@ SUPPORTED_EXT_TO_MODALITY: dict[str, str] = {
     ".vtt": "transcript",
     ".srt": "transcript",
     ".json": "transcript",
+    ".csv": "transcript",
 }
 
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}

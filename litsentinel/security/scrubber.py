@@ -23,6 +23,7 @@ TOKEN_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"), "[REDACTED_SECRET]"),
     (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"), "[REDACTED_SECRET]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"), r"\1[REDACTED_SECRET]"),
+    (re.compile(r"\b(export\s+[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASS(?:WORD|PHRASE)?)[A-Z0-9_]*=)[^\s\"';]+"), r"\1[REDACTED_SECRET]"),
 )
 
 _PCT_HEX_RE = re.compile(r"%[0-9A-F]{2}")

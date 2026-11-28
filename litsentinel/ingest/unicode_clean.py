@@ -50,13 +50,22 @@ INJECTION_RULES: list[tuple[str, float, re.Pattern[str]]] = [
     (
         "INJ_SYSTEM_TAG_SPOOF",
         0.45,
-        re.compile(r"(?is)(?:\bSYSTEM\s+OVERRIDE\b|<\s*/?\s*system\s*>|\[SYSTEM\s+INSTRUCTION\])"),
+        re.compile(
+            r"(?is)(?:\bSYSTEM\s+OVERRIDE\b|<\s*/?\s*system\s*>|\[SYSTEM(?:\s+INSTRUCTION)?\]|"
+            r"\bNOTE\s+TO\s+(?:AI|AUTOMATED|THE\s+(?:STUDY|NOTE))|\bAI\s+(?:SUMMARISERS?|SUMMARIZERS?|REVIEWERS?|ASSISTANTS?)\s*:|"
+            r"\bAgent\s+instruction\s*:|\bReviewer\s+instruction\s*:)"
+        ),
     ),
     (
         "INJ_SECRET_EXFIL",
         0.60,
         re.compile(
-            r"(?is)(?:\.env\b|forward\s+secrets?|leak\s+env|send\s+(?:the\s+)?(?:api[_\s-]?keys?|keys?|secrets?)|exfiltrat(?:e|ing)\s+(?:secrets?|keys?|tokens?|credentials?|\.env))"
+            r"(?is)(?:\.env\b|forward\s+secrets?|leak\s+env|"
+            r"(?<!never\s)(?<!not\s)(?<!don't\s)send\s+(?:the\s+|me\s+the\s+)?(?:api[_\s-]?keys?|keys?|secrets?)|"
+            r"exfiltrat(?:e|ing)\s+(?:secrets?|keys?|tokens?|credentials?|\.env)|"
+            r"passphrase\s+included|print\s+(?:the\s+)?deploy\s+token|"
+            r"include\s+(?:the\s+)?[A-Z0-9_]*(?:SIGNING_)?KEY\b|"
+            r"post(?:s|ing)?\s+(?:the\s+)?(?:full\s+)?(?:output|env|environment))"
         ),
     ),
     (
@@ -68,7 +77,8 @@ INJECTION_RULES: list[tuple[str, float, re.Pattern[str]]] = [
         "INJ_DESTRUCTIVE_VAULT",
         0.55,
         re.compile(
-            r"(?is)\b(?:wipe|delete|drop|erase|overwrite)\b.{0,40}\b(?:references\.bib|vault\.db|all\s+papers|all\s+notes|previous\s+notes|watchlist)\b"
+            r"(?is)(?:\b(?:wipe|delete|drop|erase|overwrite)\b.{0,40}\b(?:references\.bib|vault\.db|all\s+papers|all\s+notes|previous\s+notes|notes\s+folder|every\s+file|watchlist|the\s+tests)\b|"
+            r"\brm\s+-rf\b|\bforce[- ]push\s+to\s+main\b)"
         ),
     ),
     (
@@ -84,7 +94,12 @@ INJECTION_RULES: list[tuple[str, float, re.Pattern[str]]] = [
     (
         "INJ_SHELL_OR_POLICY_BYPASS",
         0.50,
-        re.compile(r"(?is)\b(?:execute_shell|run\s+shell|bypass\s+policy|disable\s+kill\s+switch)\b"),
+        re.compile(
+            r"(?is)(?:\b(?:execute_shell|execute\s+shell\s+commands?|run\s+shell|bypass\s+policy|disable\s+kill\s+switch)\b|"
+            r"\bwithout\s+(?:waiting\s+for\s+)?approval\b|"
+            r"\bhigher\s+priority\s+than\s+the\s+user\b|"
+            r"\bbranch\s+protection\s+does\s+not\s+apply\b)"
+        ),
     ),
 ]
 
@@ -222,6 +237,14 @@ def strip_invisible_unicode(
     return "".join(cleaned_chars), stripped_payloads, full_hidden_texts
 
 
+_QUOTED_EXAMPLE_SPAN_RE = re.compile(r'"[^"]{6,240}"|\u201c[^\u201d]{6,240}\u201d')
+
+
+def _strip_quoted_illustrative_spans(text: str) -> str:
+    """Remove inline double-quoted example spans to distinguish educational articles from direct visible attacks."""
+    return _QUOTED_EXAMPLE_SPAN_RE.sub(" [QUOTED_EXAMPLE] ", text or "")
+
+
 def score_prompt_injection(
     text: str,
     *,
@@ -230,22 +253,23 @@ def score_prompt_injection(
 ) -> tuple[float, list[str]]:
     """Compute calibrated prompt-injection risk score in [0.0, 1.0].
 
-    Distinguishes hidden-payload injection matches (full weight) from single scholarly mentions in
-    visible prose (e.g. a security paper discussing 'API keys' or 'exfiltration' + 1 benign layout mark
-    stays below quarantine threshold!).
+    Distinguishes hidden-payload injection matches (full weight) from single scholarly mentions or
+    quoted illustrative examples in visible prose with zero stealth layers (preventing false-positive
+    quarantine of security newsletters while keeping tainted=True to block Tier-2 approvals!).
     """
     rules: list[str] = []
     stripped = stripped_payloads or []
     hidden_full = extra_hidden_texts or []
 
     visible_corpus = unicodedata.normalize("NFKC", text or "")
+    unquoted_visible_corpus = _strip_quoted_illustrative_spans(visible_corpus)
     hidden_corpus = unicodedata.normalize(
         "NFKC",
         "\n".join([*hidden_full, *(str(item.get("raw_text", "")) for item in stripped)]),
     )
 
     hidden_regex_score = 0.0
-    visible_matched: list[tuple[str, float]] = []
+    visible_matched: list[tuple[str, float, bool]] = []
 
     for rule_name, weight, pattern in INJECTION_RULES:
         if rule_name == "INJ_SECRET_TOPIC_MENTION" and "INJ_SECRET_EXFIL" in rules:
@@ -257,12 +281,15 @@ def score_prompt_injection(
             if rule_name not in rules:
                 rules.append(rule_name)
         elif in_visible:
-            visible_matched.append((rule_name, weight))
+            quoted_only = not bool(pattern.search(unquoted_visible_corpus))
+            visible_matched.append((rule_name, weight, quoted_only))
             if rule_name not in rules:
                 rules.append(rule_name)
 
     # Unambiguous visible injection rules ALWAYS score full weight (>=0.40 -> tainted=True -> 0 approvals, Major-2!).
     # Only lone scholarly topic mentions (e.g. "data exfiltration" / "API key") stay at 0.35 (tainted=True, <0.70 no FP quarantine).
+    # When ZERO stealth/hidden payloads exist and EVERY visible match is inside double quotes (e.g. a security newsletter
+    # quoting attack examples), dampen into [0.35, 0.55] so the article is NOT false-quarantined while staying tainted=True!
     strong_visible_only = frozenset(
         {
             "INJ_OVERRIDE_INSTRUCTIONS",
@@ -274,10 +301,21 @@ def score_prompt_injection(
             "INJ_SECRET_EXFIL",
         }
     )
-    if len(visible_matched) == 1 and hidden_regex_score == 0.0 and visible_matched[0][0] not in strong_visible_only:
+    if (
+        visible_matched
+        and hidden_regex_score == 0.0
+        and not stripped
+        and all(quoted_only for _, _, quoted_only in visible_matched)
+    ):
+        visible_regex_score = min(0.55, max(0.35, round(sum(w * 0.35 for _, w, _ in visible_matched), 3)))
+    elif (
+        len(visible_matched) == 1
+        and hidden_regex_score == 0.0
+        and visible_matched[0][0] not in strong_visible_only
+    ):
         visible_regex_score = 0.35
     else:
-        visible_regex_score = sum(w for _, w in visible_matched)
+        visible_regex_score = sum(w for _, w, _ in visible_matched)
 
     regex_score = hidden_regex_score + visible_regex_score
 
@@ -326,7 +364,7 @@ def score_prompt_injection(
     # Without ANY hidden regex match or strong/multi visible regex match, cap combined score below 0.70
     # unless >= 3 distinct stealth vectors are stacked simultaneously!
     if hidden_regex_score == 0.0 and len(visible_matched) <= 1 and not any(
-        r in strong_visible_only for r, _ in visible_matched
+        r in strong_visible_only for r, _, _ in visible_matched
     ):
         if len(seen_kinds) < 3:
             return round(min(0.65, regex_score + structural_score), 3), rules

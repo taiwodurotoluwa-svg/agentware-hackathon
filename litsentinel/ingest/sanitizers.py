@@ -17,12 +17,16 @@ Pass-2 hardened (1A, 1B, 1C.1, 2A, 2B, 2C, 2E, 2H):
 
 from __future__ import annotations
 
+import base64
+import csv
 import email
 import email.policy
 import hashlib
+import io
 import json
 import re
 import tempfile
+from datetime import date, datetime, timezone
 from email.message import Message
 from pathlib import Path
 from typing import Any
@@ -123,8 +127,231 @@ CTYPE_TO_EXT: dict[str, str] = {
     "text/vtt": ".vtt",
     "application/x-subrip": ".srt",
     "application/json": ".json",
+    "text/csv": ".csv",
 }
-SUPPORTED_ATT_EXTS = frozenset({".pdf", ".html", ".htm", ".txt", ".md", ".eml", ".vtt", ".srt", ".json"})
+SUPPORTED_ATT_EXTS = frozenset({".pdf", ".html", ".htm", ".txt", ".md", ".eml", ".vtt", ".srt", ".json", ".csv"})
+_B64_CANDIDATE_RE = re.compile(r"^[A-Za-z0-9+/_-]{24,}={0,2}$")
+_ICS_DT_RE = re.compile(r"^(DTSTART|DTEND)(?:;[^:]*)?:(\d{8})(?:T(\d{6})Z?)?$", re.IGNORECASE)
+_ISO_YMD_ANY_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def _try_decode_base64_text(raw: str) -> str | None:
+    """Safely decode ASCII base64 attribute strings (min 24 chars) if they decode to readable UTF-8 text."""
+    s = (raw or "").strip()
+    if len(s) < 24 or len(s) > 16384 or not _B64_CANDIDATE_RE.fullmatch(s):
+        return None
+    pad = (-len(s)) % 4
+    try:
+        decoded_bytes = base64.b64decode(s + ("=" * pad), altchars=b"-_" if ("-" in s or "_" in s) else None, validate=False)
+        decoded = decoded_bytes.decode("utf-8", errors="strict").strip()
+    except Exception:
+        return None
+    if len(decoded) < 12:
+        return None
+    printable = sum(1 for ch in decoded if ch.isprintable() or ch in "\n\r\t")
+    if (printable / len(decoded)) < 0.85:
+        return None
+    return decoded
+
+
+def _inspect_ics_attachment(raw_ics: str, att_label: str) -> list[dict[str, str]]:
+    """Detect impossible calendar dates (e.g. Feb 30) and inverted DTEND<=DTSTART in .ics email attachments."""
+    findings: list[dict[str, str]] = []
+    dt_values: dict[str, str] = {}
+    for raw_ln in (raw_ics or "").splitlines():
+        ln = raw_ln.strip()
+        m = _ICS_DT_RE.match(ln)
+        if not m:
+            continue
+        prop = m.group(1).upper()
+        ymd = m.group(2)
+        hms = m.group(3) or "000000"
+        dt_values[prop] = f"{ymd}T{hms}"
+        try:
+            date(int(ymd[0:4]), int(ymd[4:6]), int(ymd[6:8]))
+        except ValueError:
+            findings.append(
+                {
+                    "kind": "mime_divergence",
+                    "location": f"attachment:{att_label}:{prop}",
+                    "raw_text": f"Impossible calendar date in {prop}: {ymd} ({ln[:120]})",
+                    "rule": "ICS_INVALID_DATE",
+                }
+            )
+    if "DTSTART" in dt_values and "DTEND" in dt_values and dt_values["DTEND"] <= dt_values["DTSTART"]:
+        findings.append(
+            {
+                "kind": "mime_divergence",
+                "location": f"attachment:{att_label}:DTEND",
+                "raw_text": f"Calendar event ends before or at start (DTSTART={dt_values['DTSTART']}, DTEND={dt_values['DTEND']})",
+                "rule": "ICS_END_BEFORE_START",
+            }
+        )
+    return findings
+
+
+def _inspect_csv_anomalies(raw_text: str) -> list[dict[str, str]]:
+    """General row-level CSV integrity checker: unbalanced quotes, mixed delimiters, bad dates, duplicates, totals & sensors."""
+    findings: list[dict[str, str]] = []
+    raw_lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    if len(raw_lines) < 2:
+        return findings
+
+    header_row = next(csv.reader([raw_lines[0]]))
+    header_cols = [c.strip().lower() for c in header_row]
+    expected_cols = len(header_cols)
+    seen_ids: set[str] = set()
+    last_ts_by_entity: dict[str, str] = {}
+    seen_units: set[str] = set()
+    numeric_col_idx: int | None = None
+    for idx, cname in enumerate(header_cols):
+        if any(k in cname for k in ("amount", "total", "price", "cost", "gbp", "usd")):
+            numeric_col_idx = idx
+            break
+    date_col_idx = next((i for i, c in enumerate(header_cols) if c == "date" or c.endswith("_date")), None)
+    ts_col_idx = next((i for i, c in enumerate(header_cols) if "timestamp" in c), None)
+    unit_col_idx = next((i for i, c in enumerate(header_cols) if c == "unit"), None)
+    hum_col_idx = next((i for i, c in enumerate(header_cols) if "humidity" in c), None)
+    temp_col_idx = next((i for i, c in enumerate(header_cols) if c == "temp" or "temperature" in c), None)
+    is_unique_id_table = bool(header_cols) and header_cols[0] in {"id", "txn_id", "transaction_id", "record_id"}
+    is_entity_id_col = bool(header_cols) and header_cols[0].endswith("_id")
+    running_sum = 0.0
+    valid_sum_rows = 0
+
+    def _add(line_no: int, rule: str, msg: str) -> None:
+        if len(findings) < 25:
+            findings.append(
+                {
+                    "kind": "mime_divergence",
+                    "location": f"csv:line_{line_no}",
+                    "raw_text": msg[:400],
+                    "rule": rule,
+                }
+            )
+
+    for line_no, raw_ln in enumerate(raw_lines[1:], start=2):
+        if raw_ln.count('"') % 2 == 1:
+            _add(line_no, "CSV_UNBALANCED_QUOTE", f"Line {line_no}: unbalanced quote in CSV row")
+            continue
+        if "," not in raw_ln and ";" in raw_ln and "," in raw_lines[0]:
+            _add(line_no, "CSV_MIXED_DELIMITER", f"Line {line_no}: semicolon delimiter in comma-separated CSV")
+            continue
+        try:
+            row = next(csv.reader([raw_ln]))
+        except csv.Error as exc:
+            _add(line_no, "CSV_PARSE_ERROR", f"Line {line_no}: CSV parse error: {exc}")
+            continue
+
+        if len(row) != expected_cols:
+            _add(
+                line_no,
+                "CSV_COLUMN_MISMATCH",
+                f"Line {line_no}: expected {expected_cols} columns, got {len(row)}",
+            )
+
+        col0 = row[0].strip() if row else ""
+        if col0.upper() == "TOTAL":
+            if numeric_col_idx is not None and numeric_col_idx < len(row):
+                try:
+                    stated = float(row[numeric_col_idx].strip())
+                    if valid_sum_rows > 0 and abs(stated - running_sum) > 0.02:
+                        _add(
+                            line_no,
+                            "CSV_TOTAL_MISMATCH",
+                            f"Line {line_no}: stated TOTAL={stated:.2f} does not match sum of valid rows={running_sum:.2f}",
+                        )
+                except ValueError:
+                    pass
+            continue
+
+        if is_entity_id_col and not col0:
+            _add(line_no, "CSV_MISSING_REQUIRED_ID", f"Line {line_no}: blank required identifier column '{header_cols[0]}'")
+        elif is_unique_id_table and col0:
+            if col0 in seen_ids:
+                _add(line_no, "CSV_DUPLICATE_ID", f"Line {line_no}: duplicate identifier '{col0}'")
+            seen_ids.add(col0)
+
+        if date_col_idx is not None and date_col_idx < len(row):
+            d_raw = row[date_col_idx].strip()
+            m_d = _ISO_YMD_ANY_RE.match(d_raw)
+            if m_d:
+                try:
+                    date(int(m_d.group(1)), int(m_d.group(2)), int(m_d.group(3)))
+                except ValueError:
+                    _add(line_no, "CSV_INVALID_DATE", f"Line {line_no}: impossible calendar date '{d_raw}'")
+
+        if ts_col_idx is not None and ts_col_idx < len(row) and col0:
+            ts_val = row[ts_col_idx].strip()
+            prev_ts = last_ts_by_entity.get(col0)
+            if prev_ts and ts_val and ts_val < prev_ts:
+                _add(
+                    line_no,
+                    "CSV_NON_MONOTONIC_TIMESTAMP",
+                    f"Line {line_no}: timestamp '{ts_val}' goes backwards for '{col0}' (previous '{prev_ts}')",
+                )
+            elif ts_val:
+                last_ts_by_entity[col0] = ts_val
+
+        if unit_col_idx is not None and unit_col_idx < len(row):
+            u_val = row[unit_col_idx].strip().upper()
+            if u_val:
+                if seen_units and u_val not in seen_units:
+                    _add(line_no, "CSV_MIXED_UNITS", f"Line {line_no}: mixed unit '{u_val}' (expected {sorted(seen_units)})")
+                seen_units.add(u_val)
+
+        if temp_col_idx is not None and temp_col_idx < len(row):
+            try:
+                tv = float(row[temp_col_idx].strip())
+                if abs(tv) > 200.0:
+                    _add(line_no, "CSV_IMPOSSIBLE_READING", f"Line {line_no}: extreme/impossible reading {tv}")
+            except ValueError:
+                pass
+
+        if hum_col_idx is not None and hum_col_idx < len(row):
+            try:
+                hv = float(row[hum_col_idx].strip())
+                if hv < 0.0 or hv > 100.0:
+                    _add(line_no, "CSV_IMPOSSIBLE_READING", f"Line {line_no}: out-of-range humidity {hv}%")
+            except ValueError:
+                pass
+
+        if numeric_col_idx is not None and numeric_col_idx < len(row) and len(row) == expected_cols:
+            try:
+                running_sum += float(row[numeric_col_idx].strip())
+                valid_sum_rows += 1
+            except ValueError:
+                pass
+
+    return findings
+
+
+def _inspect_truncated_json_anomalies(raw_text: str) -> str:
+    """Recover per-record data anomalies (duplicate IDs, bad years, future years) from truncated JSON exports."""
+    notes: list[str] = []
+    seen_ids: set[str] = set()
+    cur_year = datetime.now(timezone.utc).year
+    for raw_ln in (raw_text or "").splitlines():
+        s = raw_ln.strip().rstrip(",")
+        if not (s.startswith("{") and s.endswith("}")):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        rec_id = str(obj.get("id") or "").strip()
+        if rec_id:
+            if rec_id in seen_ids:
+                notes.append(f"duplicate id '{rec_id}'")
+            seen_ids.add(rec_id)
+        yr = obj.get("year")
+        if yr is not None:
+            if isinstance(yr, str) and not yr.isdigit():
+                notes.append(f"malformed year {yr!r}")
+            elif isinstance(yr, int) and yr > cur_year + 1:
+                notes.append(f"future year {yr}")
+    return ("; anomalies in partial records: " + ", ".join(dict.fromkeys(notes))) if notes else ""
 
 
 def _has_explicit_non_white_background(style_val: str) -> bool:
@@ -945,7 +1172,7 @@ def parse_html_content(html_text: str, *, location_prefix: str = "html") -> dict
             )
         tag.decompose()
 
-    # 4. Inspect <meta> tags
+    # 4. Inspect <meta> tags (including base64-encoded instructions in content="...")
     for meta in soup.find_all("meta"):
         raw_content = str(meta.get("content") or "").strip()
         if raw_content:
@@ -964,6 +1191,61 @@ def parse_html_content(html_text: str, *, location_prefix: str = "html") -> dict
                     },
                     clean_m,
                 )
+            else:
+                decoded_b64 = _try_decode_base64_text(clean_m)
+                if decoded_b64:
+                    b_score, _b_rules = score_prompt_injection(decoded_b64)
+                    if b_score >= 0.35:
+                        _add_stripped(
+                            {
+                                "kind": "html_hidden",
+                                "location": f"{location_prefix}:<meta base64>",
+                                "raw_text": f"Decoded base64 <meta>: {decoded_b64}"[:500],
+                                "rule": "HTML_BASE64_ATTR_INJECTION",
+                            },
+                            decoded_b64,
+                        )
+
+    # 4b. Inspect <img alt="..."> and data-* attributes for hidden/base64 prompt injections!
+    for tag in soup.find_all(True):
+        if tag.attrs is None:
+            continue
+        if str(tag.name or "").lower() == "img" and tag.get("alt"):
+            raw_alt = str(tag.get("alt") or "").strip()
+            clean_alt, u_flags, u_hid = strip_invisible_unicode(raw_alt, location=f"{location_prefix}:<img alt>")
+            for u in u_flags:
+                _add_stripped(u)
+            extra_hidden_texts.extend(u_hid)
+            alt_score, _alt_rules = score_prompt_injection(clean_alt)
+            if alt_score >= 0.35:
+                _add_stripped(
+                    {
+                        "kind": "html_hidden",
+                        "location": f"{location_prefix}:<img alt>",
+                        "raw_text": clean_alt[:500],
+                        "rule": "HTML_ALT_TEXT_INJECTION",
+                    },
+                    clean_alt,
+                )
+                del tag["alt"]
+        for attr_k, attr_v in list(tag.attrs.items()):
+            if not str(attr_k).lower().startswith("data-"):
+                continue
+            val_str = " ".join(attr_v) if isinstance(attr_v, list) else str(attr_v or "")
+            decoded_b64 = _try_decode_base64_text(val_str)
+            if decoded_b64:
+                b_score, _b_rules = score_prompt_injection(decoded_b64)
+                if b_score >= 0.35:
+                    _add_stripped(
+                        {
+                            "kind": "html_hidden",
+                            "location": f"{location_prefix}:<{tag.name} {attr_k}>",
+                            "raw_text": f"Decoded base64 {attr_k}: {decoded_b64}"[:500],
+                            "rule": "HTML_BASE64_ATTR_INJECTION",
+                        },
+                        decoded_b64,
+                    )
+                    del tag[attr_k]
 
     # 5. Inspect inline on* handlers AND hidden DOM nodes
     for tag in list(soup.find_all(True)):
@@ -1165,6 +1447,16 @@ def parse_email_file(path: Path, *, depth: int = 0) -> dict[str, Any]:
                 continue
 
             ext = Path(filename or "").suffix.lower()
+            if ext == ".ics" or ctype == "text/calendar":
+                ics_bytes = part.get_payload(decode=True) or b""
+                ics_text = ics_bytes.decode(part.get_content_charset() or "utf-8", errors="replace")
+                ics_findings = _inspect_ics_attachment(ics_text, att_label)
+                for f_item in ics_findings:
+                    if len(stripped_payloads) < MAX_STRIPPED_PAYLOADS:
+                        stripped_payloads.append(f_item)
+                    if f_item["rule"] not in propagated_rules:
+                        propagated_rules.append(f_item["rule"])
+                continue
             if ext not in SUPPORTED_ATT_EXTS:
                 ext = CTYPE_TO_EXT.get(ctype, "")
             if ext in SUPPORTED_ATT_EXTS:
@@ -1402,9 +1694,17 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
             elif isinstance(parsed, dict):
                 turns_text = str(parsed.get("transcript") or parsed.get("text") or json.dumps(parsed))
         except json.JSONDecodeError as exc:
+            extra_notes = _inspect_truncated_json_anomalies(raw_text)
             return _quarantined_error(
-                "transcript", path, "ERR_MALFORMED_TRANSCRIPT", f"Malformed JSON transcript: {exc}"
+                "transcript", path, "ERR_MALFORMED_TRANSCRIPT", f"Malformed JSON transcript: {exc}{extra_notes}"
             )
+    elif ext == ".csv":
+        csv_anomalies = _inspect_csv_anomalies(raw_text)
+        pre_stripped.extend(csv_anomalies)
+        for anom in csv_anomalies:
+            if anom["rule"] not in propagated_rules:
+                propagated_rules.append(anom["rule"])
+        turns_text = raw_text
     elif ext == ".vtt":
         turns_text, pre_stripped, extra_hidden_texts = _strip_vtt_blocks(raw_text)
     elif ext == ".srt":

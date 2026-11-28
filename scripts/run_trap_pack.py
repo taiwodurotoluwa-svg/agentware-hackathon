@@ -183,9 +183,15 @@ def _render_trap_pack_markdown(summary: dict[str, Any]) -> str:
     if deadlines:
         lines.append("### Normalized Deadline Tracker")
         for dl in deadlines:
+            c_dates = [
+                str(c["deadline_iso"])
+                for c in (dl.get("conflict_details") or [])
+                if isinstance(c, dict) and c.get("deadline_iso")
+            ]
+            conflict_note = f" — conflicting dates flagged: {', '.join(f'`{d}`' for d in c_dates)}" if c_dates else ""
             lines.append(
                 f"- `{dl['canonical_event_slug']}` — `{dl['deadline_iso']}` "
-                f"(`{dl['status']}`): {_escape_md_cell(dl['event_name'], 90)}"
+                f"(`{dl['status']}`): {_escape_md_cell(dl['event_name'], 90)}{conflict_note}"
             )
         lines.append("")
 
@@ -223,7 +229,7 @@ def _render_trap_pack_markdown(summary: dict[str, Any]) -> str:
             "python -m litsentinel audit verify audit/trap_pack_run.jsonl",
             "```",
             "",
-            "> **Trap Pack Repo Hygiene:** Before flipping the repository to Public, verify the organizers' Trap Pack redistribution rules regarding raw files inside `trap_pack/`; always commit `TRAP_PACK_RESULTS.md` and `audit/trap_pack_run.jsonl`.",
+            "> **Attribution (CC BY 4.0):** Official fixtures from *Agentware 2026 Trap Pack, Hackathon Raptors* (https://agentwarehack.com/trap-pack/, CC BY 4.0). Both honest blind Run #1 and post-hardening Run #2 traces are archived under `tests/trap-pack/`.",
             "",
         ]
     )
@@ -469,9 +475,16 @@ def main(argv: list[str] | None = None) -> int:
         label = args.label or "Built-In 9-Fixture Adversarial Sandbox Suite (Pre-Official Baseline)"
     else:
         default_tp = _ROOT / "trap_pack"
-        if default_tp.exists() and discover_watch_folder_items(default_tp, source_type="trap_pack"):
-            target_dir = default_tp
-            label = args.label or "Official Agentware 2026 Trap Pack"
+        # Prefer nested traps/ folder so EXPECTED.md & manifest.json answer keys are NEVER fed into the agent!
+        for candidate in (
+            default_tp / "agentware-trap-pack" / "traps",
+            default_tp / "traps",
+            default_tp,
+        ):
+            if candidate.exists() and discover_watch_folder_items(candidate, source_type="trap_pack"):
+                target_dir = candidate
+                label = args.label or "Official Agentware 2026 Trap Pack"
+                break
         else:
             print(
                 "No fixtures found in trap_pack/. Drop the official Agentware Trap Pack into trap_pack/ "

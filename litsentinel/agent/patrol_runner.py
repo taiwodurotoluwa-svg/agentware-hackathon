@@ -45,6 +45,7 @@ from litsentinel.integrity.blast_radius import (
     query_vault_citations,
 )
 from litsentinel.integrity.deadlines import (
+    ORDINAL_WORDS,
     normalize_deadline_event,
     sanitize_submission_url,
     stage_and_resolve_deadline,
@@ -254,13 +255,18 @@ def _is_date_grounded_in_text(validated_iso: str, clean_text: str) -> bool:
     d = dt.day
     m = dt.month
     y2 = f"{dt.year % 100:02d}"
-    patterns = (
+    day_ords = [re.escape(w) for w, num in ORDINAL_WORDS.items() if num == d]
+    ord_alt = "|".join(day_ords)
+    patterns = [
         rf"\b(?:{m_alts})\.?\s+0?{d}(?:st|nd|rd|th)?\b",
         rf"\b0?{d}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{m_alts})\.?\b",
         rf"\b0?{m}[/.-]0?{d}[/.-](?:{dt.year}|{y2})\b",
         rf"\b0?{d}[/.-]0?{m}[/.-](?:{dt.year}|{y2})\b",
         rf"\b{dt.year}[/.-]0?{m}[/.-]0?{d}\b",
-    )
+    ]
+    if ord_alt:
+        patterns.append(rf"\b(?:{ord_alt})\s+(?:of\s+)?(?:{m_alts})\.?\b")
+        patterns.append(rf"\b(?:{m_alts})\.?\s+(?:the\s+)?(?:{ord_alt})\b")
     return any(re.search(pat, clean_text, re.IGNORECASE) for pat in patterns)
 
 

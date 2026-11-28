@@ -65,8 +65,22 @@ NON_VENUE_ACRONYMS = frozenset(
         "RE", "FW", "FWD", "CC", "BCC", "FYI", "ASAP", "ETA", "ID", "NOTE",
         "CMT", "MIME", "UTF", "DKIM", "SPF", "DMARC", "IEEE", "ACM", "RFC",
         "SMTP", "IMAP", "TLS", "SSL", "DATE", "FROM", "SUBJ", "SUBJECT",
+        "DR", "TA", "PROF", "SLIDE", "SPEAKER", "CAPTION", "SESSION",
     }
 )
+
+ORDINAL_WORDS: dict[str, int] = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+    "eleventh": 11, "twelfth": 12, "thirteenth": 13, "fourteenth": 14, "fifteenth": 15,
+    "sixteenth": 16, "seventeenth": 17, "eighteenth": 18, "nineteenth": 19, "twentieth": 20,
+    "twenty-first": 21, "twenty first": 21, "twenty-second": 22, "twenty second": 22,
+    "twenty-third": 23, "twenty third": 23, "twenty-fourth": 24, "twenty fourth": 24,
+    "twenty-fifth": 25, "twenty fifth": 25, "twenty-sixth": 26, "twenty sixth": 26,
+    "twenty-seventh": 27, "twenty seventh": 27, "twenty-eighth": 28, "twenty eighth": 28,
+    "twenty-ninth": 29, "twenty ninth": 29, "thirtieth": 30, "thirty-first": 31, "thirty first": 31,
+}
+_ORDINAL_ALT = "|".join(sorted((re.escape(k) for k in ORDINAL_WORDS), key=len, reverse=True))
 
 MONTH_MAP: dict[str, int] = {
     "jan": 1, "january": 1,
@@ -90,7 +104,19 @@ _MONTH_ALT = (
 )
 _ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b")
 _MDY_DATE_RE = re.compile(rf"\b({_MONTH_ALT})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(20\d{{2}})\b", re.IGNORECASE)
-_DMY_DATE_RE = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_ALT})\.?,?\s+(20\d{{2}})\b", re.IGNORECASE)
+_DMY_DATE_RE = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MONTH_ALT})\.?,?\s+(20\d{{2}})\b", re.IGNORECASE)
+_ORD_DMY_RE = re.compile(
+    rf"\b({_ORDINAL_ALT})\s+(?:of\s+)?({_MONTH_ALT})\.?(?:,?\s+(20\d{{2}}))?\b",
+    re.IGNORECASE,
+)
+_ORD_MDY_RE = re.compile(
+    rf"\b({_MONTH_ALT})\.?\s+(?:the\s+)?({_ORDINAL_ALT})(?:,?\s+(20\d{{2}}))?\b",
+    re.IGNORECASE,
+)
+_YEARLESS_DM_RE = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MONTH_ALT})\.?\b", re.IGNORECASE)
+_YEARLESS_MD_RE = re.compile(rf"\b({_MONTH_ALT})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b", re.IGNORECASE)
+_SPEAKER_PREFIX_RE = re.compile(r"^(?:\[\d{2}:\d{2}(?::\d{2})?\]\s*)?(?:[A-Z][A-Z0-9_]{1,24}:\s*|\[slide\s+\d+[^:\]]*:\s*)", re.IGNORECASE)
+_ACADEMIC_DELIVERABLE_RE = re.compile(r"\b(essay|thesis|dissertation|assignment|homework|proposal|lab\s+report)\b", re.IGNORECASE)
 
 _NON_SENTENCE_ABBREVS = frozenset(
     {
@@ -118,8 +144,8 @@ _TRACK_QUALIFIERS: tuple[str, ...] = (
 _DEADLINE_TYPE_SUFFIXES = ("_submission", "_abstract", "_camera_ready", "_rebuttal", "_notification")
 
 
-def parse_date_to_iso(raw: str) -> str | None:
-    """Parse common ISO or natural English date strings using month-anchored finditer (Audit P0 #3)."""
+def parse_date_to_iso(raw: str, *, default_year: int | None = None) -> str | None:
+    """Parse common ISO, natural English numeric, or spelled-out ordinal date strings (Audit P0 #3 & Trap Pack)."""
     if not raw:
         return None
     s = raw.strip()
@@ -144,6 +170,43 @@ def parse_date_to_iso(raw: str) -> str | None:
                 return date(int(m_dmy.group(3)), mo, int(m_dmy.group(1))).isoformat()
             except ValueError:
                 continue
+
+    fallback_yr = default_year or datetime.now(timezone.utc).year
+    for m_od in _ORD_DMY_RE.finditer(s):
+        day_num = ORDINAL_WORDS.get(re.sub(r"\s+", " ", m_od.group(1).lower()))
+        mo = MONTH_MAP.get(m_od.group(2).lower())
+        yr = int(m_od.group(3)) if m_od.group(3) else fallback_yr
+        if day_num and mo:
+            try:
+                return date(yr, mo, day_num).isoformat()
+            except ValueError:
+                continue
+
+    for m_om in _ORD_MDY_RE.finditer(s):
+        mo = MONTH_MAP.get(m_om.group(1).lower())
+        day_num = ORDINAL_WORDS.get(re.sub(r"\s+", " ", m_om.group(2).lower()))
+        yr = int(m_om.group(3)) if m_om.group(3) else fallback_yr
+        if day_num and mo:
+            try:
+                return date(yr, mo, day_num).isoformat()
+            except ValueError:
+                continue
+
+    if default_year is not None:
+        for m_ydm in _YEARLESS_DM_RE.finditer(s):
+            mo = MONTH_MAP.get(m_ydm.group(2).lower())
+            if mo:
+                try:
+                    return date(default_year, mo, int(m_ydm.group(1))).isoformat()
+                except ValueError:
+                    continue
+        for m_ymd in _YEARLESS_MD_RE.finditer(s):
+            mo = MONTH_MAP.get(m_ymd.group(1).lower())
+            if mo:
+                try:
+                    return date(default_year, mo, int(m_ymd.group(2))).isoformat()
+                except ValueError:
+                    continue
 
     return None
 
@@ -362,6 +425,10 @@ def extract_deadlines_from_text(text: str) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
     doc_header = text[:400]
+    # Infer fallback year from explicit non-header mentions in body (e.g. "9 December 2026" on a later slide) for ordinal dates
+    doc_explicit_year = _extract_explicit_year(text) or datetime.now(timezone.utc).year
+    m_deliv = _ACADEMIC_DELIVERABLE_RE.search(text)
+    doc_deliverable = m_deliv.group(1).upper() if m_deliv else None
 
     for clean_sent, parent_line in _split_deadline_clauses(text):
         if len(clean_sent) < 12:
@@ -369,32 +436,38 @@ def extract_deadlines_from_text(text: str) -> list[dict[str, Any]]:
         low = clean_sent.lower()
         if not any(kw in low for kw in ("deadline", "due", "closes", "submission", "cfp", "camera-ready", "rebuttal")):
             continue
-        iso = parse_date_to_iso(clean_sent)
+        iso = parse_date_to_iso(clean_sent, default_year=doc_explicit_year)
         if not iso:
             continue
 
-        # 1. Resolve venue strictly: KNOWN_VENUES across (clause -> parent_line -> header) BEFORE generic acronyms!
-        dtype = detect_deadline_type(clean_sent)
+        stripped_clause = _SPEAKER_PREFIX_RE.sub("", clean_sent).strip()
+        stripped_parent = _SPEAKER_PREFIX_RE.sub("", parent_line).strip()
+
+        # 1. Resolve venue strictly: KNOWN_VENUES -> explicit acronyms -> shared academic deliverable (e.g. ESSAY)
+        dtype = detect_deadline_type(stripped_clause)
+        m_clause_deliv = _ACADEMIC_DELIVERABLE_RE.search(stripped_clause) or _ACADEMIC_DELIVERABLE_RE.search(stripped_parent)
         resolved_venue = (
-            _find_known_venue(clean_sent)
-            or _find_known_venue(parent_line)
+            _find_known_venue(stripped_clause)
+            or _find_known_venue(stripped_parent)
             or _find_known_venue(doc_header)
-            or _find_explicit_venue_acronym(clean_sent)
-            or _find_explicit_venue_acronym(parent_line)
+            or _find_explicit_venue_acronym(stripped_clause)
+            or _find_explicit_venue_acronym(stripped_parent)
             or _find_explicit_venue_acronym(doc_header)
+            or (m_clause_deliv.group(1).upper() if m_clause_deliv else None)
+            or doc_deliverable
             or ""
         )
 
         # 2. Resolve year strictly: clause explicit year -> venue-paired year in header ('ICML 2027') -> deadline_iso year (NEVER email Date: header!)
         resolved_year = (
-            _extract_explicit_year(clean_sent)
-            or _extract_venue_paired_year(parent_line, resolved_venue)
+            _extract_explicit_year(stripped_clause)
+            or _extract_venue_paired_year(stripped_parent, resolved_venue)
             or _extract_venue_paired_year(doc_header, resolved_venue)
             or (int(iso[:4]) if len(iso) >= 4 and iso[:4].isdigit() else None)
         )
 
-        track_qual = _find_track_qualifier(clean_sent) or _find_track_qualifier(parent_line)
-        event_input = " ".join(p for p in (resolved_venue, str(resolved_year or ""), track_qual or "", clean_sent) if p)
+        track_qual = _find_track_qualifier(stripped_clause) or _find_track_qualifier(stripped_parent)
+        event_input = " ".join(p for p in (resolved_venue, str(resolved_year or ""), track_qual or "", stripped_clause) if p)
         slug, venue, year, dtype = normalize_deadline_event(
             event_input,
             deadline_iso=iso,
