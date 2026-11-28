@@ -22,7 +22,7 @@ TOKEN_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"), "[REDACTED_SECRET]"),
     (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"), "[REDACTED_SECRET]"),
     (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"), "[REDACTED_SECRET]"),
-    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"), r"\1[REDACTED_SECRET]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]{8,}=*"), r"\1[REDACTED_SECRET]"),
     (re.compile(r"\b(export\s+[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASS(?:WORD|PHRASE)?)[A-Z0-9_]*=)[^\s\"';]+"), r"\1[REDACTED_SECRET]"),
 )
 

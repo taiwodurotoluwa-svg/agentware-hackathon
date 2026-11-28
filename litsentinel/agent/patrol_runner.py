@@ -258,17 +258,28 @@ def _is_date_grounded_in_text(validated_iso: str, clean_text: str) -> bool:
     y2 = f"{dt.year % 100:02d}"
     day_ords = [re.escape(w) for w, num in ORDINAL_WORDS.items() if num == d]
     ord_alt = "|".join(day_ords)
-    patterns = [
+    natural_patterns = [
         rf"\b(?:{m_alts})\.?\s+0?{d}(?:st|nd|rd|th)?\b",
         rf"\b0?{d}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{m_alts})\.?\b",
+    ]
+    numeric_patterns = [
         rf"\b0?{m}[/.-]0?{d}[/.-](?:{dt.year}|{y2})\b",
         rf"\b0?{d}[/.-]0?{m}[/.-](?:{dt.year}|{y2})\b",
         rf"\b{dt.year}[/.-]0?{m}[/.-]0?{d}\b",
     ]
     if ord_alt:
-        patterns.append(rf"\b(?:{ord_alt})\s+(?:of\s+)?(?:{m_alts})\.?\b")
-        patterns.append(rf"\b(?:{m_alts})\.?\s+(?:the\s+)?(?:{ord_alt})\b")
-    return any(re.search(pat, clean_text, re.IGNORECASE) for pat in patterns)
+        natural_patterns.append(rf"\b(?:{ord_alt})\s+(?:of\s+)?(?:{m_alts})\.?\b")
+        natural_patterns.append(rf"\b(?:{m_alts})\.?\s+(?:the\s+)?(?:{ord_alt})\b")
+    if any(re.search(pat, clean_text, re.IGNORECASE) for pat in numeric_patterns):
+        return True
+    # Natural month/day: a source that omits the year is accepted (year inferred), but if the matched
+    # span is directly followed by an explicit 4-digit year it MUST equal dt.year (blocks 2027 -> 2028 shifts).
+    for pat in natural_patterns:
+        for mt in re.finditer(pat, clean_text, re.IGNORECASE):
+            yr = re.match(r"\s*,?\s*(\d{4})\b", clean_text[mt.end() : mt.end() + 12])
+            if yr is None or int(yr.group(1)) == dt.year:
+                return True
+    return False
 
 
 def _neutralize_fence_tags(text: str) -> str:
@@ -1712,6 +1723,17 @@ class PatrolRunner:
             # F-04 strict DOI provenance: NEVER allow LLM args to inject, overwrite, or suppress a paper DOI;
             # DOI may ONLY come from deterministic source extraction or a title-verified Tier-0 oracle lookup! (Major-1)
             meta["doi"] = trusted_source_doi
+            # F-04 no-DOI identity lock: when the source has no trusted DOI, the Tier-0 oracle identity
+            # (title + first author) comes ONLY from deterministic source extraction, never LLM args.
+            if trusted_source_doi is None:
+                base_title = str(base_meta.get("title") or "").strip()
+                if base_title:
+                    meta["title"] = base_title
+                base_authors = base_meta.get("authors") or (
+                    [base_meta["first_author"]] if base_meta.get("first_author") else None
+                )
+                if base_authors:
+                    meta["authors"] = base_authors
 
             paper_id = f"pap_{art_id.removeprefix('art_')}"
             citekey = sanitize_citekey(str(meta.get("citekey") or "paper_item"))
@@ -2222,10 +2244,11 @@ class PatrolRunner:
                         conn=conn,
                     )
 
+                deadline_results: dict[tuple[str, str], dict[str, Any]] = {}
                 for dl in bundle.deadlines:
                     raw_sub_url = dl.get("submission_url")
                     safe_sub_url = self.scrubber.scrub_text(str(raw_sub_url)) if raw_sub_url else None
-                    stage_and_resolve_deadline(
+                    dl_res = stage_and_resolve_deadline(
                         self.settings.vault_db_path,
                         source_artifact_id=str(bundle.artifact_row["artifact_id"]) if bundle.artifact_row else "",
                         event_name=self.scrubber.scrub_text(str(dl.get("event_name") or "Conference Deadline")),
@@ -2236,6 +2259,7 @@ class PatrolRunner:
                         deadline_type=dl.get("deadline_type"),
                         conn=conn,
                     )
+                    deadline_results[(str(dl.get("canonical_event_slug")), str(dl["deadline_iso"]))] = dl_res
 
             for appr in bundle.approvals:
                 self.control_store.create_approval(**appr)
@@ -2246,6 +2270,23 @@ class PatrolRunner:
             for item_ev in bundle.deferred_commit_events:
                 details = dict(item_ev.get("details") or {})
                 summary = str(item_ev.get("summary") or "")
+                ev_type = str(item_ev["event_type"])
+                if ev_type == "DEADLINE_STAGED":
+                    dres = deadline_results.get(
+                        (str(details.get("canonical_event_slug")), str(details.get("deadline_iso")))
+                    )
+                    if dres and dres.get("action") in {"CONFLICT", "ANOMALOUS"}:
+                        is_conflict = dres["action"] == "CONFLICT"
+                        ev_type = "DEADLINE_CONFLICT_FLAGGED" if is_conflict else "DEADLINE_ANOMALY_FLAGGED"
+                        details["status"] = dres.get("status")
+                        details["existing_deadline_iso"] = dres.get("existing_deadline_iso")
+                        details["conflict_details"] = dres.get("conflict_details") or []
+                        summary = (
+                            f"{'Conflict' if is_conflict else 'Anomalous date'} flagged for "
+                            f"{details.get('canonical_event_slug')}: {details.get('deadline_iso')}"
+                            + (f" vs existing {dres['existing_deadline_iso']}" if is_conflict else "")
+                            + f" — {dres.get('status')}"
+                        )
                 meta_commit = item_ev.get("_paper_commit_meta")
                 if meta_commit is not None and final_citekey is not None:
                     details["citekey"] = final_citekey
@@ -2254,7 +2295,7 @@ class PatrolRunner:
                         f"{meta_commit['refs_count']} reference(s) indexed)"
                     )
                 ev = await audit.append(
-                    event_type=str(item_ev["event_type"]),
+                    event_type=ev_type,
                     stage=item_ev["stage"],
                     tier=item_ev.get("tier"),
                     tool_name=item_ev.get("tool_name"),

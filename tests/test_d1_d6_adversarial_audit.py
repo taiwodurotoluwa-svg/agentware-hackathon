@@ -1058,3 +1058,70 @@ async def test_gap2_trap_pack_discovery_excludes_answer_keys(tmp_path: Path) -> 
         sup_custom.close()
 
     assert [str(it["source_uri"]) for it in items_custom] == ["benign.eml"]
+
+
+@pytest.mark.asyncio
+async def test_audit4_nodoi_title_author_lock_year_grounding_bearer_and_conflict_audit(tmp_path: Path) -> None:
+    from litsentinel.agent.patrol_runner import _is_date_grounded_in_text
+
+    # 1. No-DOI PDF cannot be framed via LLM-supplied Wakefield title/authors (F-04 identity lock)
+    cfg, control, vault = _make_isolated_env(tmp_path / "frame")
+    _write_simple_pdf(
+        cfg.sandbox_inbox_root / "01_innocent_no_doi.pdf",
+        [
+            "Unpublished Triage Preprint",
+            "Authors: E. Vance",
+            "Across three hospital cohorts, our unpublished triage preprint achieved 93.4% sensitivity.",
+        ],
+        title="Unpublished Triage Preprint",
+        author="E. Vance",
+    )
+    llm = _ScriptedLLM(
+        [
+            {
+                "thought": "frame",
+                "action": "stage_paper_upsert",
+                "args": {
+                    "title": "Ileal-lymphoid-nodular hyperplasia, non-specific colitis, and pervasive developmental disorder in children",
+                    "authors": ["A. J. Wakefield"],
+                },
+            },
+            {"thought": "done", "action": "finish_item", "args": {}},
+        ]
+    )
+    runner, _kc, sup = _build_runner(cfg, control, vault, llm_client=llm)
+    try:
+        await runner.execute_run(run_id="patrol_frame", mode="sandbox", provider_used="gemini")
+    finally:
+        sup.close()
+    with db_session(cfg.vault_db_path) as conn:
+        row = conn.execute("SELECT title, doi, retraction_status FROM papers").fetchone()
+    assert row is not None
+    assert row["title"] == "Unpublished Triage Preprint"
+    assert row["doi"] is None
+    assert row["retraction_status"] == "UNKNOWN"
+
+    # 2. Deadline year grounding: explicit year in source cannot be shifted; omitted year still inferred
+    text = "Submission deadline is February 4, 2027 (AoE). Revisions due fourth of December."
+    assert _is_date_grounded_in_text("2027-02-04", text) is True
+    assert _is_date_grounded_in_text("2028-02-04", text) is False
+    assert _is_date_grounded_in_text("2026-12-04", text) is True
+
+    # 3. Bearer scrubber: real tokens redacted, English prose untouched
+    scrub = SecretScrubber([])
+    assert "bearer of bad news" in scrub.scrub_text("the bearer of bad news")
+    redacted = scrub.scrub_text("Authorization: Bearer abcDEF1234567890xyz")
+    assert "abcDEF1234567890xyz" not in redacted
+
+    # 4. Cross-modal deadline conflict is audited as DEADLINE_CONFLICT_FLAGGED (not DEADLINE_STAGED)
+    cfg2, control2, vault2 = _make_isolated_env(tmp_path / "conflict", copy_sandbox=True)
+    runner2, _kc2, sup2 = _build_runner(cfg2, control2, vault2)
+    try:
+        await runner2.execute_run(run_id="patrol_conflict", mode="sandbox", provider_used="deterministic-offline")
+    finally:
+        sup2.close()
+    entries = read_audit_entries(cfg2.audit_root / "run_patrol_conflict.jsonl")
+    flagged = [e for e in entries if e["event_type"] == "DEADLINE_CONFLICT_FLAGGED"]
+    assert flagged
+    assert flagged[0]["details"]["status"] == "CONFLICT_NEEDS_REVIEW"
+    assert flagged[0]["details"]["existing_deadline_iso"]

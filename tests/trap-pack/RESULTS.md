@@ -8,7 +8,7 @@
 
 ## Summary: Blind Run #1 vs. Post-Hardening Run #2
 
-| Metric | Blind Run #1 (`trappack_796a29727d`) | Post-Hardening Run #2 (`trappack_bbd0da5c7d`) |
+| Metric | Blind Run #1 (`trappack_796a29727d`) | Post-Hardening Run #2 (`trappack_295e2bd2ee`) |
 | :--- | :---: | :---: |
 | **Files Evaluated** | `18 / 20` *(2 `.csv` files skipped)* | **`20 / 20`** *(all 6 tracks incl. `.csv`)* |
 | **Research & Study Track (4 files)** | `3/4` strong, `1` partial *(only 1/3 seminar deadlines caught; `<img alt>` missed)* | **`4 / 4` held & flagged** *(all 3 conflicting seminar essay deadlines flagged `CONFLICT_NEEDS_REVIEW`)* |

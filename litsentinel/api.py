@@ -701,7 +701,12 @@ def create_app(
                     exec_path_rel = to_posix_rel(out_file, cfg.project_root)
 
                 elif tool_name == "delete_vault_record":
-                    if kill_coordinator.active_run_id is not None or kill_coordinator.is_killing:
+                    if (
+                        kill_coordinator.active_run_id is not None
+                        or kill_coordinator.is_killing
+                        or app.state.run_lock.locked()
+                        or control_store.get_active_run_id() is not None
+                    ):
                         raise HTTPException(
                             status_code=409,
                             detail=(
