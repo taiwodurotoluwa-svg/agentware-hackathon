@@ -2010,6 +2010,11 @@ class PatrolRunner:
                     dl[fld] = val
             # Strict YYYY-MM-DD calendar date validation inside ReAct loop so bad LLM dates become recoverable TOOL_ERROR! (Audit #4)
             raw_iso = str(dl.get("deadline_iso") or "").strip()
+            # Real LLMs often emit a datetime (`2026-12-09T17:00:00`); keep only the calendar date. The
+            # date is still validated below and must remain grounded in the source text downstream.
+            dt_match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?", raw_iso)
+            if dt_match:
+                raw_iso = dt_match.group(1)
             if not _ISO_DATE_EXACT_RE.fullmatch(raw_iso):
                 raise ValueError(f"Invalid deadline_iso {raw_iso!r}: must be a valid ISO date YYYY-MM-DD")
             try:
