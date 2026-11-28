@@ -15,7 +15,7 @@ from litsentinel.integrity.oracles import (
     normalize_first_author,
     normalize_title,
 )
-from litsentinel.vault.db import db_session, utc_now_iso
+from litsentinel.vault.db import compute_blast_radius_on_conn, db_session, utc_now_iso
 
 # Minor errata (CORRECTION) are NOT zombie retractions; only RETRACTED & EXPRESSION_OF_CONCERN trigger zombie sweeps
 ZOMBIE_TRIGGER_STATUSES = frozenset({"RETRACTED", "EXPRESSION_OF_CONCERN"})
@@ -223,68 +223,9 @@ def apply_retroactive_zombie_sweep(
         )
 
 
-def compute_blast_radius(vault_db_path: Path) -> list[dict[str, Any]]:
-    """Compute Blast Radius across both 1-hop cited_retraction_alerts and 0-hop directly RETRACTED vault papers."""
-    by_doi: dict[str, dict[str, Any]] = {}
-
-    def _entry(key_doi: str, title: str) -> dict[str, Any]:
-        slot = by_doi.get(key_doi)
-        if slot is None:
-            slot = {
-                "retracted_doi": key_doi,
-                "retracted_title": title or "Retracted Work",
-                "citekeys": set(),
-                "claim_ids": set(),
-            }
-            by_doi[key_doi] = slot
-        elif title and (slot["retracted_title"] == "Retracted Work" or title < slot["retracted_title"]):
-            # Deterministic canonical title when grouped solely by DOI
-            slot["retracted_title"] = title
-        return slot
-
-    with db_session(vault_db_path) as conn:
-        # 1-hop: vault papers citing retracted works (grouped cleanly by normalized DOI only)
-        alert_rows = conn.execute(
-            """
-            SELECT a.cited_doi, a.cited_title, p.citekey, c.claim_id
-            FROM cited_retraction_alerts a
-            JOIN papers p ON p.paper_id = a.paper_id
-            LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
-            ORDER BY a.cited_doi ASC, p.citekey ASC
-            """
-        ).fetchall()
-        for r in alert_rows:
-            norm_doi = normalize_doi(r["cited_doi"]) or str(r["cited_doi"])
-            slot = _entry(norm_doi, str(r["cited_title"] or ""))
-            if r["citekey"]:
-                slot["citekeys"].add(str(r["citekey"]))
-            if r["claim_id"]:
-                slot["claim_ids"].add(str(r["claim_id"]))
-
-        # 0-hop: directly retracted papers inside the vault itself
-        direct_rows = conn.execute(
-            """
-            SELECT p.paper_id, p.doi, p.citekey, p.title, c.claim_id
-            FROM papers p
-            LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
-            WHERE p.retraction_status = 'RETRACTED'
-            ORDER BY p.paper_id ASC
-            """
-        ).fetchall()
-        for r in direct_rows:
-            key_doi = normalize_doi(r["doi"]) or f"paper:{r['paper_id']}"
-            slot = _entry(key_doi, str(r["title"] or ""))
-            if r["citekey"]:
-                slot["citekeys"].add(str(r["citekey"]))
-            if r["claim_id"]:
-                slot["claim_ids"].add(str(r["claim_id"]))
-
-    return [
-        {
-            "retracted_doi": entry["retracted_doi"],
-            "retracted_title": entry["retracted_title"],
-            "affected_papers": sorted(entry["citekeys"]),
-            "affected_claims_count": len(entry["claim_ids"]),
-        }
-        for _k, entry in sorted(by_doi.items(), key=lambda pair: pair[0])
-    ]
+def compute_blast_radius(vault_db_path: Path, *, conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    """Compute Blast Radius using the single canonical aggregator shared with VaultStore.get_overview() (Audit P1 #8)."""
+    if conn is not None:
+        return compute_blast_radius_on_conn(conn)
+    with db_session(vault_db_path) as local_conn:
+        return compute_blast_radius_on_conn(local_conn)

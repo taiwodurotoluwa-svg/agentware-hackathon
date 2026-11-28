@@ -1,8 +1,8 @@
 """Zero-Trust Retraction & Metadata Oracles (Offline SQLite + Live Crossref & OpenAlex).
 
 Hard invariants (F-04, SPEC.md §3.1 & §8.1):
-- Bundled `data/retraction_index.db` (<500 KB) indexes BOTH `(doi)` AND `(title_norm, first_author_norm)`
-  so `resolve_paper_metadata(title, author)` works 100% air-gapped offline AND online.
+- Bundled `data/retraction_index.db` (<500 KB) indexes `(doi)`, `(title_norm, first_author_norm)`,
+  AND `(first_author_norm)` so offline resolution works cleanly even at 5,000+ synced rows.
 - Zero-Trust Oracle Provenance: `papers.retraction_status` may ONLY be mutated by an authentic
   `OracleVerdict` minted inside this module with the unexported `_ORACLE_TOKEN` sentinel and
   `provenance_verified=True`. LLM text or forged constructors can NEVER set retraction status!
@@ -60,8 +60,8 @@ CREATE TABLE IF NOT EXISTS retractions (
 );
 CREATE INDEX IF NOT EXISTS idx_retractions_title_author
     ON retractions(title_norm, first_author_norm);
-CREATE INDEX IF NOT EXISTS idx_retractions_title
-    ON retractions(title_norm);
+CREATE INDEX IF NOT EXISTS idx_retractions_author
+    ON retractions(first_author_norm);
 """
 
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
@@ -83,11 +83,16 @@ def _strip_diacritics(text: str) -> str:
 
 
 def normalize_doi(doi: str | None) -> str | None:
+    """Normalize DOI and reject unsafe whitespace, traversal segments ('..'), query/fragment chars (Audit P2 #6)."""
     if not doi:
         return None
     cleaned = _DOI_PREFIX_RE.sub("", doi.strip()).strip().rstrip(".,;)]}")
     cleaned = cleaned.lower()
     if not cleaned.startswith("10.") or "/" not in cleaned:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ch in "?#\\" for ch in cleaned):
+        return None
+    if any(seg in ("", ".", "..") for seg in cleaned.split("/")):
         return None
     return cleaned
 
@@ -100,13 +105,26 @@ def normalize_title(title: str | None) -> str:
     return _MULTI_SPACE_RE.sub(" ", norm).strip()
 
 
+def _extract_compound_surname(tokens: list[str]) -> str:
+    """Walk backwards from the last token including preceding nobiliary particles ('Jan van der Waals' -> 'vanderwaals')."""
+    if not tokens:
+        return ""
+    idx = len(tokens) - 1
+    parts = [tokens[idx]]
+    idx -= 1
+    while idx >= 0 and tokens[idx].lower() in _SURNAME_PARTICLES:
+        parts.insert(0, tokens[idx])
+        idx -= 1
+    return "".join(parts)
+
+
 def normalize_first_author(author: str | None) -> str:
-    """Extract normalized lowercase ASCII surname from varied citation formats:
-    'R. Patel et al.', 'Patel, R.', 'R. Patel, E. Smith', 'R. Patel, Jr.', 'Jan Hendrik Schön'."""
+    """Extract normalized lowercase ASCII surname symmetrically across citation formats:
+    'R. Patel et al.', 'Patel, R.', 'R. Patel, E. Smith', 'R. Patel, Jr.', 'Jan Hendrik Schön',
+    'Jan van der Waals' == 'van der Waals, J.' (Audit P2 #1)."""
     if not author:
         return ""
     text = _strip_diacritics(author).strip()
-    # Keep first author if separated by ';', ' and ', or '&'
     first = re.split(r";|\band\b|&", text, maxsplit=1, flags=re.IGNORECASE)[0].strip()
     first = re.sub(r"\(\d{4}\)", " ", first)
     first = _AUTHOR_NOISE_RE.sub(" ", first)
@@ -116,20 +134,17 @@ def normalize_first_author(author: str | None) -> str:
         left, _right = [p.strip() for p in first.split(",", 1)]
         left_tokens = re.findall(r"[A-Za-z][A-Za-z\-']*", left)
         if len(left_tokens) == 1:
-            # Inverted single surname: "Patel, R." / "Dasenbrock-Gammon, Nathan"
             surname_part = left_tokens[0]
         elif len(left_tokens) >= 2 and all(t.lower() in _SURNAME_PARTICLES for t in left_tokens[:-1]):
-            # Compound nobiliary surname: "van der Waals, J."
             surname_part = "".join(left_tokens)
         else:
-            # Comma-separated "First Last, First Last" list: "R. Patel, E. Smith" -> take surname of left
             long_tokens = [t for t in left_tokens if len(t) > 1]
-            surname_part = long_tokens[-1] if long_tokens else (left_tokens[-1] if left_tokens else left)
+            surname_part = _extract_compound_surname(long_tokens or left_tokens)
     else:
         tokens = [t for t in re.findall(r"[A-Za-z][A-Za-z\-']*", first) if len(t) > 1]
         if not tokens:
             tokens = re.findall(r"[A-Za-z][A-Za-z\-']*", first)
-        surname_part = tokens[-1] if tokens else first
+        surname_part = _extract_compound_surname(tokens) if tokens else first
     return _NON_ALNUM_RE.sub("", surname_part.lower()).strip()
 
 
@@ -223,7 +238,6 @@ def _apply_oracle_retraction_status_on_conn(
     new_rank = RETRACTION_SEVERITY.get(trusted.status, 0)
 
     if new_rank < cur_rank:
-        # Never downgrade confirmed RETRACTED / EXPRESSION_OF_CONCERN / CORRECTION / verified CLEAN!
         if norm_doi:
             conn.execute(
                 "UPDATE papers SET doi = COALESCE(NULLIF(doi, ''), ?) WHERE paper_id = ?",
@@ -256,8 +270,8 @@ def apply_oracle_retraction_status(
 ) -> bool:
     """Mutate vault.db:papers.retraction_status strictly from a verified Tier-0 OracleVerdict.
 
-    Never downgrades an existing higher-severity status (e.g. RETRACTED -> UNKNOWN/CLEAN) or
-    replaces verified confidence with unverified/partial_fallback on transient outages.
+    Returns True iff `retraction_status`/`verification_confidence` was applied (False when the paper
+    row does not exist or when a lower-severity downgrade was blocked, even if an empty DOI was backfilled).
     Supports an optional caller-owned SQLite `conn` for single-transaction atomic commits.
     """
     trusted = assert_trusted_oracle_verdict(verdict)
@@ -329,24 +343,29 @@ def upsert_retraction_records(db_path: Path, records: list[dict[str, Any]]) -> i
 
 
 def sync_retraction_index_from_csv(csv_text: str, db_path: Path, *, max_rows: int = 5000) -> int:
-    """Import Retraction Watch CSV rows (skipping Reinstatements & invalid DOIs before max_rows)."""
-    reader = csv.DictReader(io.StringIO(csv_text))
+    """Import Retraction Watch CSV rows (stripping UTF-8 BOM, removing Reinstatements & skipping invalid DOIs)."""
+    cleaned_csv = (csv_text or "").lstrip("\ufeff")
+    reader = csv.DictReader(io.StringIO(cleaned_csv))
     batch: list[dict[str, Any]] = []
+    reinstated_dois: list[str] = []
+
     for row in reader:
-        if len(batch) >= max_rows:
-            break
         nature = (row.get("RetractionNature") or row.get("status") or "Retraction").lower()
-        # Explicitly skip Reinstatements so reinstated papers are never falsely flagged as RETRACTED
-        if "reinstat" in nature:
-            continue
         doi = normalize_doi(row.get("OriginalPaperDOI") or row.get("doi") or row.get("DOI"))
+        # Explicitly skip Reinstatements AND remove any stale RETRACTED entry for reinstated DOIs! (Audit P2 #6)
+        if "reinstat" in nature:
+            if doi:
+                reinstated_dois.append(doi)
+            continue
+        if len(batch) >= max_rows:
+            continue
         title = str(row.get("Title") or row.get("title") or "").strip()
         if not doi or not title:
             continue
         author = row.get("Author") or row.get("first_author") or row.get("Authors") or "Unknown"
         if "expression" in nature:
             status = "EXPRESSION_OF_CONCERN"
-        elif "correction" in nature or "erratum" in nature:
+        elif "correction" in nature or "erratum" in nature or "corrigendum" in nature:
             status = "CORRECTION"
         else:
             status = "RETRACTED"
@@ -366,7 +385,16 @@ def sync_retraction_index_from_csv(csv_text: str, db_path: Path, *, max_rows: in
                 "source": "retraction_watch_local",
             }
         )
-    return upsert_retraction_records(db_path, batch)
+
+    added = upsert_retraction_records(db_path, batch)
+    if reinstated_dois and db_path.exists():
+        conn = sqlite3.connect(str(db_path), timeout=10.0)
+        try:
+            conn.executemany("DELETE FROM retractions WHERE doi = ?", [(d,) for d in set(reinstated_dois)])
+            conn.commit()
+        finally:
+            conn.close()
+    return added
 
 
 class OracleClient:
@@ -413,14 +441,12 @@ class OracleClient:
                     (norm_title, norm_author),
                 ).fetchone()
 
-            # Only match by title alone when the caller did NOT specify an author (avoids homonymous title FPs!)
             if row is None and norm_title and not norm_author:
                 row = conn.execute(
                     "SELECT * FROM retractions WHERE title_norm = ? LIMIT 1",
                     (norm_title,),
                 ).fetchone()
 
-            # Fuzzy token overlap fallback (requires >= 3 significant tokens & respects author constraint!)
             if row is None and norm_title:
                 sig_tokens = [t for t in norm_title.split() if len(t) >= 3]
                 if len(sig_tokens) >= 3:
@@ -469,7 +495,6 @@ class OracleClient:
         doi: str | None = None,
     ) -> dict[str, Any]:
         """Resolve canonical DOI & metadata offline first, then Crossref -> OpenAlex when online."""
-        # 1. Air-gapped local index lookup off the event loop (instant, 0 network required)
         local = await asyncio.to_thread(self.lookup_local_index, doi=doi, title=title, author=author)
         if local is not None:
             return {
@@ -497,7 +522,6 @@ class OracleClient:
                 "fallback_used": False,
             }
 
-        # 2. Online Crossref bibliographic query -> graceful OpenAlex failover on 429/5xx/timeout
         crossref_failed = False
         query_parts = [p for p in (title, author) if p and p.strip()]
         query_str = " ".join(query_parts).strip()
@@ -513,7 +537,6 @@ class OracleClient:
                 return cr
             crossref_failed = True
 
-        # 3. Graceful fallback to OpenAlex
         oa = await self._search_openalex(doi=norm_doi, title=title, author=author)
         if oa is not None:
             oa["fallback_used"] = crossref_failed
@@ -540,14 +563,12 @@ class OracleClient:
         author: str | None = None,
     ) -> OracleVerdict:
         """Deterministic Tier-0 retraction verification (local RW SQLite + Crossref + OpenAlex cross-check/failover)."""
-        # 1. Check bundled local Retraction Watch SQLite index first (100% air-gapped safe)
         local = await asyncio.to_thread(self.lookup_local_index, doi=doi, title=title, author=author)
         if local is not None:
             return local
 
         norm_doi = normalize_doi(doi)
         if not self.online or self.fetcher is None:
-            # Honest air-gapped cache miss: absence from compact local DB is NOT verified CLEAN!
             return _mint_trusted_verdict(
                 status="UNKNOWN",
                 source="retraction_watch_local",
@@ -558,7 +579,6 @@ class OracleClient:
                 fallback_used=False,
             )
 
-        # Resolve missing DOI online if only title/author was provided
         if not norm_doi and title:
             meta = await self.resolve_paper_metadata(title=title, author=author)
             norm_doi = normalize_doi(meta.get("doi"))
@@ -590,16 +610,16 @@ class OracleClient:
                 verdict = _parse_crossref_retraction(norm_doi, msg)
                 if verdict.status != "CLEAN":
                     return verdict
-                # Crossref 200 CLEAN — still cross-check OpenAlex in case publisher omitted Crossmark notices!
                 crossref_clean_verdict = verdict
             elif status_code in {429, 500, 502, 503, 504}:
                 crossref_failed = True
         except PolicyDeniedError:
             raise
-        except (httpx.HTTPError, json.JSONDecodeError, OSError, ValueError):
+        except (httpx.HTTPError, json.JSONDecodeError, OSError, ValueError, TypeError):
             crossref_failed = True
 
-        # 3. OpenAlex cross-check / graceful failover (annotates verification_confidence="partial_fallback" on failure)
+        # 3. OpenAlex cross-check / graceful failover
+        openalex_failed = False
         try:
             oa_url = f"https://api.openalex.org/works/https://doi.org/{quote(norm_doi, safe='/')}"
             status_code, _final, body, _hdrs = await self.fetcher.fetch_bytes(oa_url, max_retries=1)
@@ -631,23 +651,26 @@ class OracleClient:
                     verification_confidence="partial_fallback" if crossref_failed else "verified",
                     fallback_used=crossref_failed,
                 )
+            elif status_code in {429, 500, 502, 503, 504}:
+                openalex_failed = True
         except PolicyDeniedError:
             raise
-        except (httpx.HTTPError, json.JSONDecodeError, OSError, ValueError):
-            pass
+        except (httpx.HTTPError, json.JSONDecodeError, OSError, ValueError, TypeError):
+            openalex_failed = True
 
         if crossref_clean_verdict is not None:
             return crossref_clean_verdict
 
-        # Both remote oracles failed transiently -> honest local-index fallback
+        # Distinguish clean 404 (unindexed new preprint -> unverified, fallback_used=False) from upstream failure! (Audit P2 #3)
+        any_upstream_error = crossref_failed or openalex_failed
         return _mint_trusted_verdict(
             status="UNKNOWN",
             source="retraction_watch_local",
             doi=norm_doi,
             title=(title or "").strip(),
             first_author=(author or "").strip(),
-            verification_confidence="partial_fallback",
-            fallback_used=True,
+            verification_confidence="partial_fallback" if any_upstream_error else "unverified",
+            fallback_used=any_upstream_error,
         )
 
     async def _fetch_crossref_work(self, norm_doi: str) -> dict[str, Any] | None:
@@ -678,7 +701,7 @@ class OracleClient:
             }
         except PolicyDeniedError:
             raise
-        except (httpx.HTTPError, json.JSONDecodeError, OSError, ValueError):
+        except (httpx.HTTPError, json.JSONDecodeError, OSError, ValueError, TypeError):
             return None
 
     async def _search_crossref(
@@ -727,7 +750,7 @@ class OracleClient:
                 }
         except PolicyDeniedError:
             raise
-        except (httpx.HTTPError, json.JSONDecodeError, OSError, ValueError):
+        except (httpx.HTTPError, json.JSONDecodeError, OSError, ValueError, TypeError):
             return None
         return None
 
@@ -789,7 +812,7 @@ class OracleClient:
                 }
         except PolicyDeniedError:
             raise
-        except (httpx.HTTPError, json.JSONDecodeError, OSError, ValueError):
+        except (httpx.HTTPError, json.JSONDecodeError, OSError, ValueError, TypeError):
             return None
         return None
 
@@ -797,9 +820,22 @@ class OracleClient:
 def _extract_crossref_year(msg: dict[str, Any]) -> int | None:
     for key in ("published-print", "published-online", "issued", "created"):
         parts = (msg.get(key) or {}).get("date-parts") or []
-        if parts and parts[0] and isinstance(parts[0][0], int):
+        if parts and isinstance(parts[0], list) and parts[0] and isinstance(parts[0][0], int) and not isinstance(parts[0][0], bool):
             return int(parts[0][0])
     return None
+
+
+def _format_crossref_date_parts(date_obj: Any) -> str | None:
+    """Safely format Crossref {'date-parts': [[Y, M, D]]}, tolerating [[None]] without raising TypeError (Audit P1 #4)."""
+    if not isinstance(date_obj, dict):
+        return None
+    dparts = date_obj.get("date-parts")
+    if not isinstance(dparts, list) or not dparts or not isinstance(dparts[0], list) or not dparts[0]:
+        return None
+    nums = dparts[0][:3]
+    if not all(isinstance(x, int) and not isinstance(x, bool) for x in nums):
+        return None
+    return "-".join(f"{x:02d}" for x in nums)
 
 
 def _parse_crossref_retraction(norm_doi: str, msg: dict[str, Any]) -> OracleVerdict:
@@ -842,19 +878,19 @@ def _parse_crossref_retraction(norm_doi: str, msg: dict[str, Any]) -> OracleVerd
     for upd in updates:
         u_type = str(upd.get("type") or upd.get("label") or "").lower()
         u_label = upd.get("label") or upd.get("type")
-        dparts = (upd.get("updated") or {}).get("date-parts") or []
-        parsed_date = "-".join(f"{int(x):02d}" for x in dparts[0][:3]) if (dparts and dparts[0]) else None
+        parsed_date = _format_crossref_date_parts(upd.get("updated"))
 
-        if "retract" in u_type:
+        if "retract" in u_type or "withdraw" in u_type:
             _upgrade("RETRACTED", f"Crossref update: {u_label}", parsed_date)
         elif "expression" in u_type:
             _upgrade("EXPRESSION_OF_CONCERN", f"Crossref update: {u_label}", parsed_date)
-        elif "correction" in u_type or "erratum" in u_type:
+        elif "correction" in u_type or "erratum" in u_type or "corrigendum" in u_type:
             _upgrade("CORRECTION", f"Crossref update: {u_label}", parsed_date)
 
-    # 3. Title explicitly prefixed with "RETRACTED:"
-    if title.lower().startswith("retracted:"):
-        _upgrade("RETRACTED", "Crossref title marked RETRACTED")
+    # 3. Title explicitly prefixed with "RETRACTED:" or "WITHDRAWN:"
+    low_title = title.lower()
+    if low_title.startswith("retracted:") or low_title.startswith("withdrawn:"):
+        _upgrade("RETRACTED", "Crossref title marked RETRACTED/WITHDRAWN")
 
     return _mint_trusted_verdict(
         status=retraction_status,

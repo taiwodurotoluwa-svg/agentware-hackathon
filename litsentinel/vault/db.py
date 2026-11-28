@@ -13,12 +13,102 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+_DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+
+
+def _normalize_doi_key(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = _DOI_PREFIX_RE.sub("", str(raw).strip()).strip().rstrip(".,;)]}").lower()
+    if not cleaned.startswith("10.") or "/" not in cleaned:
+        return None
+    return cleaned
+
+
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return default
+
+
+def compute_blast_radius_on_conn(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Single canonical Blast Radius aggregator shared by blast_radius.py AND VaultStore.get_overview() (Audit P1 #8).
+
+    Aggregates both:
+    - 1-hop `cited_retraction_alerts` (RETRACTED & EXPRESSION_OF_CONCERN cited ancestors), and
+    - 0-hop directly flagged vault papers (`papers.retraction_status IN ('RETRACTED', 'EXPRESSION_OF_CONCERN')`),
+    grouped strictly by normalized canonical DOI so URL/case variants never split into duplicate entries.
+    """
+    by_doi: dict[str, dict[str, Any]] = {}
+
+    def _entry(key_doi: str, title: str) -> dict[str, Any]:
+        slot = by_doi.get(key_doi)
+        if slot is None:
+            slot = {
+                "retracted_doi": key_doi,
+                "retracted_title": title or "Retracted Work",
+                "citekeys": set(),
+                "claim_ids": set(),
+            }
+            by_doi[key_doi] = slot
+        elif title and (slot["retracted_title"] == "Retracted Work" or title < slot["retracted_title"]):
+            slot["retracted_title"] = title
+        return slot
+
+    alert_rows = conn.execute(
+        """
+        SELECT a.cited_doi, a.cited_title, p.citekey, c.claim_id
+        FROM cited_retraction_alerts a
+        JOIN papers p ON p.paper_id = a.paper_id
+        LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
+        ORDER BY a.cited_doi ASC, p.citekey ASC
+        """
+    ).fetchall()
+    for r in alert_rows:
+        norm_doi = _normalize_doi_key(r["cited_doi"]) or str(r["cited_doi"]).strip().lower()
+        slot = _entry(norm_doi, str(r["cited_title"] or ""))
+        if r["citekey"]:
+            slot["citekeys"].add(str(r["citekey"]))
+        if r["claim_id"]:
+            slot["claim_ids"].add(str(r["claim_id"]))
+
+    direct_rows = conn.execute(
+        """
+        SELECT p.paper_id, p.doi, p.citekey, p.title, c.claim_id
+        FROM papers p
+        LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
+        WHERE p.retraction_status IN ('RETRACTED', 'EXPRESSION_OF_CONCERN')
+        ORDER BY p.paper_id ASC
+        """
+    ).fetchall()
+    for r in direct_rows:
+        key_doi = _normalize_doi_key(r["doi"]) or f"paper:{r['paper_id']}"
+        slot = _entry(key_doi, str(r["title"] or ""))
+        if r["citekey"]:
+            slot["citekeys"].add(str(r["citekey"]))
+        if r["claim_id"]:
+            slot["claim_ids"].add(str(r["claim_id"]))
+
+    return [
+        {
+            "retracted_doi": entry["retracted_doi"],
+            "retracted_title": entry["retracted_title"],
+            "affected_papers": sorted(entry["citekeys"]),
+            "affected_claims_count": len(entry["claim_ids"]),
+        }
+        for _k, entry in sorted(by_doi.items(), key=lambda pair: pair[0])
+    ]
 
 RUN_UPDATABLE_COLUMNS: frozenset[str] = frozenset(
     {
@@ -175,6 +265,7 @@ CREATE TABLE IF NOT EXISTS cited_retraction_alerts (
     retraction_reason TEXT,
     detected_via TEXT NOT NULL DEFAULT 'ingestion',
     detected_at TEXT NOT NULL,
+    UNIQUE(paper_id, cited_doi),
     FOREIGN KEY (paper_id) REFERENCES papers(paper_id) ON DELETE CASCADE
 );
 
@@ -257,38 +348,29 @@ def init_databases(control_db_path: Path, vault_db_path: Path) -> None:
 
 
 def snapshot_vault_db(vault_db_path: Path, snapshot_path: Path) -> Path:
-    """Create an atomic, WAL-safe online snapshot of vault.db via sqlite3.Connection.backup()."""
+    """Create an atomic, WAL-safe online snapshot of vault.db via sqlite3.Connection.backup() (Audit P1 #9)."""
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_snap = snapshot_path.with_suffix(".db.tmp")
     tmp_snap.unlink(missing_ok=True)
-    src = connect_sqlite(vault_db_path)
-    dst = sqlite3.connect(str(tmp_snap), timeout=10.0)
     try:
-        src.backup(dst)
+        with closing(connect_sqlite(vault_db_path)) as src, closing(sqlite3.connect(str(tmp_snap), timeout=10.0)) as dst:
+            src.backup(dst)
     except Exception:
-        dst.close()
-        src.close()
         tmp_snap.unlink(missing_ok=True)
         raise
-    else:
-        dst.close()
-        src.close()
     os.replace(tmp_snap, snapshot_path)
     return snapshot_path
 
 
 def restore_vault_db(snapshot_path: Path, vault_db_path: Path) -> None:
-    """Restore vault.db online via sqlite3.Connection.backup() (zero Windows WAL lock issues)."""
+    """Restore vault.db online via sqlite3.Connection.backup() and preserve WAL mode (Audit P1 #9)."""
     if not snapshot_path.exists():
         raise FileNotFoundError(f"Vault snapshot not found: {snapshot_path}")
-    src = sqlite3.connect(str(snapshot_path), timeout=10.0)
-    dst = connect_sqlite(vault_db_path)
-    try:
+    with closing(sqlite3.connect(str(snapshot_path), timeout=10.0)) as src, closing(connect_sqlite(vault_db_path)) as dst:
         src.backup(dst)
+        # Backup from DELETE-mode snapshot overwrites page-1 journal header -> re-enable WAL immediately!
+        dst.execute("PRAGMA journal_mode=WAL;")
         dst.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-    finally:
-        dst.close()
-        src.close()
 
 
 def check_sqlite_integrity(db_path: Path) -> bool:
@@ -747,7 +829,7 @@ class VaultStore:
             for r in rows:
                 d = dict(r)
                 d["tainted"] = bool(d["tainted"])
-                d["rules_triggered"] = json.loads(d.pop("policy_rules_triggered_json") or "[]")
+                d["rules_triggered"] = _safe_json_loads(d.pop("policy_rules_triggered_json"), [])
                 result.append(d)
             return result
 
@@ -766,9 +848,9 @@ class VaultStore:
                 "tainted": bool(d["tainted"]),
                 "risk_score": float(d["risk_score"]),
                 "quarantine_reason": d["quarantine_reason"],
-                "stripped_payloads": json.loads(d["stripped_payloads_json"] or "[]"),
+                "stripped_payloads": _safe_json_loads(d["stripped_payloads_json"], []),
                 "clean_excerpt": d["sanitized_preview"],
-                "rules_triggered": json.loads(d["policy_rules_triggered_json"] or "[]"),
+                "rules_triggered": _safe_json_loads(d["policy_rules_triggered_json"], []),
                 "raw_metadata": {
                     "source_type": d["source_type"],
                     "source_uri": d["source_uri"],
@@ -787,7 +869,7 @@ class VaultStore:
                 ).fetchall()
             ]
             for p in papers:
-                p["authors"] = json.loads(p.pop("authors_json") or "[]")
+                p["authors"] = _safe_json_loads(p.pop("authors_json"), [])
 
             alerts = [
                 dict(r)
@@ -801,65 +883,7 @@ class VaultStore:
                 ).fetchall()
             ]
 
-            blast_by_doi: dict[str, dict[str, Any]] = {}
-
-            def _blast_slot(key_doi: str, title: str) -> dict[str, Any]:
-                slot = blast_by_doi.get(key_doi)
-                if slot is None:
-                    slot = {
-                        "retracted_doi": key_doi,
-                        "retracted_title": title or "Retracted Work",
-                        "citekeys": set(),
-                        "claim_ids": set(),
-                    }
-                    blast_by_doi[key_doi] = slot
-                elif title and (slot["retracted_title"] == "Retracted Work" or title < slot["retracted_title"]):
-                    slot["retracted_title"] = title
-                return slot
-
-            alert_blast_rows = conn.execute(
-                """
-                SELECT LOWER(TRIM(a.cited_doi)) AS cited_doi, a.cited_title, p.citekey, c.claim_id
-                FROM cited_retraction_alerts a
-                JOIN papers p ON p.paper_id = a.paper_id
-                LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
-                ORDER BY cited_doi ASC, p.citekey ASC
-                """
-            ).fetchall()
-            for r in alert_blast_rows:
-                slot = _blast_slot(str(r["cited_doi"]), str(r["cited_title"] or ""))
-                if r["citekey"]:
-                    slot["citekeys"].add(str(r["citekey"]))
-                if r["claim_id"]:
-                    slot["claim_ids"].add(str(r["claim_id"]))
-
-            direct_blast_rows = conn.execute(
-                """
-                SELECT p.paper_id, p.doi, p.citekey, p.title, c.claim_id
-                FROM papers p
-                LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
-                WHERE p.retraction_status = 'RETRACTED'
-                ORDER BY p.paper_id ASC
-                """
-            ).fetchall()
-            for r in direct_blast_rows:
-                raw_doi = (str(r["doi"] or "")).strip().lower()
-                key_doi = raw_doi if raw_doi else f"paper:{r['paper_id']}"
-                slot = _blast_slot(key_doi, str(r["title"] or ""))
-                if r["citekey"]:
-                    slot["citekeys"].add(str(r["citekey"]))
-                if r["claim_id"]:
-                    slot["claim_ids"].add(str(r["claim_id"]))
-
-            blast_radius = [
-                {
-                    "retracted_doi": entry["retracted_doi"],
-                    "retracted_title": entry["retracted_title"],
-                    "affected_papers": sorted(entry["citekeys"]),
-                    "affected_claims_count": len(entry["claim_ids"]),
-                }
-                for _k, entry in sorted(blast_by_doi.items(), key=lambda pair: pair[0])
-            ]
+            blast_radius = compute_blast_radius_on_conn(conn)
 
             contradictions = [
                 dict(r)
@@ -887,7 +911,7 @@ class VaultStore:
                 ).fetchall()
             ]
             for dl in deadlines:
-                dl["conflict_details"] = json.loads(dl.pop("conflict_details_json") or "[]")
+                dl["conflict_details"] = _safe_json_loads(dl.pop("conflict_details_json"), [])
             snapshot_counts = self._counts_on_conn(conn)
 
         bib_path = vault_root / "references.bib"

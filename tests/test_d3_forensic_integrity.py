@@ -677,3 +677,216 @@ def test_fuzzy_deadline_conflicts_cross_year_cross_venue_and_extraction_edge_cas
     assert classify_deadline_anomaly("2032-05-01", reference_date=ref_today) == "ANOMALOUS_DATE_NEEDS_REVIEW"
     slug, venue, yr, dtype = normalize_deadline_event("NeurIPS 2027 Abstract Registration", deadline_iso="2027-05-10")
     assert (slug, venue, yr, dtype) == ("neurips_2027_abstract", "NeurIPS", 2027, "abstract")
+
+
+@pytest.mark.asyncio
+async def test_pass2_p0_p1_p2_p3_forensic_integrity_regressions(tmp_path: Path) -> None:
+    """Pass-2 audit regressions covering P0 #1-#3, P1 #4-#9, P2 #1-#6, and P3 #1-#3."""
+    from litsentinel.integrity.deadlines import detect_deadline_type, parse_date_to_iso
+    from litsentinel.integrity.oracles import normalize_doi
+    from litsentinel.vault.db import VaultStore, restore_vault_db, snapshot_vault_db
+
+    # --- P0 #1: QuoteVerifier rejects sign flips, inequality flips, antonyms, prefix drops & ResNetA/ResNetB ---
+    verifier = QuoteVerifier()
+    adversarial_pairs = [
+        (
+            "The treatment showed a -5.2% change (p > 0.05) across all four clinical benchmarks in our study.",
+            "The treatment showed a +5.2% change (p > 0.05) across all four clinical benchmarks in our study.",
+        ),
+        (
+            "The treatment showed a -5.2% change (p > 0.05) across all four clinical benchmarks in our study.",
+            "The treatment showed a -5.2% change (p < 0.05) across all four clinical benchmarks in our study.",
+        ),
+        (
+            "The intervention had a non-significant effect across all four multi-center clinical benchmark cohorts.",
+            "The intervention had a significant effect across all four multi-center clinical benchmark cohorts.",
+        ),
+        (
+            "The intervention produced insignificant gains across all four multi-center clinical benchmark cohorts.",
+            "The intervention produced significant gains across all four multi-center clinical benchmark cohorts.",
+        ),
+        (
+            "Diagnostic sensitivity decreased markedly across all four multi-center hospital validation cohorts.",
+            "Diagnostic sensitivity increased markedly across all four multi-center hospital validation cohorts.",
+        ),
+        (
+            "The protocol proved ineffective across all four multi-center hospital validation cohorts in practice.",
+            "The protocol proved effective across all four multi-center hospital validation cohorts in practice.",
+        ),
+        (
+            "Biomarker levels were uncorrelated with survival across all four multi-center clinical cohorts.",
+            "Biomarker levels were correlated with survival across all four multi-center clinical cohorts.",
+        ),
+        (
+            "Published results were irreproducible across all four independent multi-center validation cohorts.",
+            "Published results were reproducible across all four independent multi-center validation cohorts.",
+        ),
+        (
+            "Evaluation showed ResNetA achieved consistent calibration across all four hospital validation cohorts.",
+            "Evaluation showed ResNetB achieved consistent calibration across all four hospital validation cohorts.",
+        ),
+    ]
+    for source_txt, forged_quote in adversarial_pairs:
+        res = verifier.verify_quote(forged_quote, pages=[{"page_number": 1, "text": source_txt}])
+        assert res.verified is False, f"QuoteVerifier falsely approved: {forged_quote!r}"
+
+    # Unicode minus (\u2212) + soft hyphen (\u00ad) & 2-split shift (-2) still pass cleanly!
+    unicode_src = "The treat\u00adment showed a \u22125.2% change (p > 0.05) across all four cohorts."
+    assert verifier.verify_quote(
+        "The treatment showed a -5.2% change (p > 0.05) across all four cohorts.",
+        pages=[{"page_number": 1, "text": unicode_src}],
+    ).verified is True
+    double_split_src = "Across three hos pital co horts, our triage agent achieved 94.2% sensitivity."
+    assert verifier.verify_quote(
+        "Across three hospital cohorts, our triage agent achieved 94.2% sensitivity.",
+        pages=[{"page_number": 2, "text": double_split_src}],
+    ).verified is True
+
+    # --- P0 #2: detect_claim_relation baseline-first phrasing & [0,1] decimal metrics ---
+    rel_drop, _, _ = detect_claim_relation(
+        "Triage agent sensitivity dropped from 94.2% to 63.1% on external cohorts.",
+        "Autonomous triage agent achieved 94.2% sensitivity.",
+    )
+    assert rel_drop == "CONTRADICTS"
+
+    rel_sup_base, _, _ = detect_claim_relation(
+        "Our method outperforms prior triage model (80.0% sensitivity), reaching 94.0% sensitivity.",
+        "Prior triage model achieved 80.0% sensitivity.",
+    )
+    assert rel_sup_base == "SUPERSEDES"
+
+    rel_dec, _, _ = detect_claim_relation(
+        "External triage cohort AUROC dropped to 0.72 under domain shift.",
+        "Triage cohort achieved 0.94 AUROC during validation.",
+    )
+    assert rel_dec == "CONTRADICTS"
+
+    # --- P1 #7: N=1 single-claim vault BM25 retrieval succeeds cleanly ---
+    cfg = Settings.from_root(tmp_path)
+    cfg.ensure_dirs()
+    init_databases(cfg.control_db_path, cfg.vault_db_path)
+    now = utc_now_iso()
+    with db_session(cfg.vault_db_path) as conn:
+        conn.execute(
+            "INSERT INTO artifacts (artifact_id, run_id, modality, source_type, source_uri, sha256, status, ingested_at) VALUES ('a1', 'r1', 'pdf', 'watch_folder', 'p1.pdf', 's1', 'PROCESSED', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO papers (paper_id, artifact_id, citekey, title, doi, retraction_status, added_at) VALUES ('p1', 'a1', 'smith_2026_agents', 'Triage Agents', 'https://doi.org/10.5555/retracted-url', 'RETRACTED', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO claims (claim_id, paper_id, claim_text, verbatim_quote, page_number, section, verified) VALUES ('c1', 'p1', 'Triage classifier achieved 94.2% sensitivity on radiology scans.', 'Triage classifier achieved 94.2% sensitivity on radiology scans.', 1, 'Results', 1)"
+        )
+        conn.execute(
+            "INSERT INTO cited_retraction_alerts (alert_id, paper_id, cited_doi, cited_title, retraction_source, detected_via, detected_at) VALUES ('al_1', 'p1', '10.5555/retracted-url', 'Triage Agents', 'crossref', 'ingestion', ?)",
+            (now,),
+        )
+    retriever = BM25ClaimRetriever()
+    n1_hits = retriever.search_vault_claims(
+        cfg.vault_db_path,
+        "Prospective triage sensitivity under hospital shift dropped sharply across new clinics.",
+        exclude_paper_id="p2",
+    )
+    assert len(n1_hits) == 1 and n1_hits[0]["claim_id"] == "c1"
+
+    # --- P1 #8: Single Blast Radius aggregator deduplicates URL vs bare DOI across get_overview & compute_blast_radius ---
+    v_store = VaultStore(cfg.vault_db_path)
+    ov_blast = v_store.get_overview(cfg.vault_root)["blast_radius"]
+    fn_blast = compute_blast_radius(cfg.vault_db_path)
+    assert ov_blast == fn_blast
+    assert len(ov_blast) == 1
+    assert ov_blast[0]["retracted_doi"] == "10.5555/retracted-url"
+
+    # --- P1 #9: restore_vault_db preserves PRAGMA journal_mode == 'wal' ---
+    snap_path = cfg.snapshots_root / "wal_check.db"
+    snapshot_vault_db(cfg.vault_db_path, snap_path)
+    restore_vault_db(snap_path, cfg.vault_db_path)
+    with db_session(cfg.vault_db_path) as conn:
+        jmode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+    assert jmode == "wal"
+
+    # --- P0 #3, P1 #5, P1 #6, P3 #3: Deadlines date parsing, email Date/CMT hijack & Workshop vs Main Track ---
+    assert parse_date_to_iso("Track 1 2027 full paper deadline is February 4, 2027.") == "2027-02-04"
+    assert parse_date_to_iso("12 papers 2027 due 4 Feb 2027") == "2027-02-04"
+    assert detect_deadline_type("Full paper submission (following abstract registration) is due Feb 4, 2027") == "submission"
+
+    eml_text = (
+        "Date: Sat, 28 Nov 2026 09:00:00 +0000\n"
+        "Subject: ICML 2027 Call for Papers\n\n"
+        "Submit camera-ready PDF via CMT by March 1, 2027."
+    )
+    eml_dls = extract_deadlines_from_text(eml_text)
+    assert len(eml_dls) == 1
+    assert eml_dls[0]["venue_acronym"] == "ICML"
+    assert eml_dls[0]["year"] == 2027
+    assert eml_dls[0]["canonical_event_slug"] == "icml_2027_camera_ready"
+
+    ref_today = date(2026, 11, 28)
+    main_dl = stage_and_resolve_deadline(
+        cfg.vault_db_path,
+        source_artifact_id="a1",
+        event_name="ICML 2027 Main Track",
+        deadline_iso="2027-02-04",
+        verbatim_quote="ICML 2027 Main Track due Feb 4, 2027.",
+        reference_date=ref_today,
+    )
+    ws_dl = stage_and_resolve_deadline(
+        cfg.vault_db_path,
+        source_artifact_id="a1",
+        event_name="ICML 2027 Workshop on Clinical Agents",
+        deadline_iso="2027-04-15",
+        verbatim_quote="ICML 2027 Workshop on Clinical Agents due Apr 15, 2027.",
+        reference_date=ref_today,
+    )
+    assert main_dl["action"] == "INSERT" and main_dl["status"] == "ACTIVE"
+    assert ws_dl["action"] == "INSERT" and ws_dl["status"] == "ACTIVE"
+
+    # --- P1 #4 & P2 #1, #3, #6: Crossref [[None]] date-parts, withdrawal/corrigendum, clean 404, particles, BOM/Reinstatement, DOI hygiene ---
+    v_none_dt = _parse_crossref_retraction(
+        "10.5555/withdraw-none-dt",
+        {
+            "title": ["Withdrawn Paper"],
+            "updated-by": [{"type": "withdrawal", "label": "Withdrawal", "updated": {"date-parts": [[None]]}}],
+        },
+    )
+    assert v_none_dt.status == "RETRACTED"
+    assert v_none_dt.retraction_date is None
+
+    v_corrig = _parse_crossref_retraction(
+        "10.5555/corrig-test",
+        {"title": ["Corrig Paper"], "updated-by": [{"type": "corrigendum", "label": "Corrigendum"}]},
+    )
+    assert v_corrig.status == "CORRECTION"
+
+    # Symmetric nobiliary particle parsing & DOI path-segment hygiene
+    assert normalize_first_author("Jan van der Waals") == normalize_first_author("van der Waals, J.") == "vanderwaals"
+    assert normalize_doi("10.1000/../etc/passwd") is None
+    assert normalize_doi("10.1000/bad doi") is None
+
+    # Clean 404 from both Crossref & OpenAlex -> unverified, fallback_used=False!
+    index_db = tmp_path / "rw.db"
+    build_index(index_db)
+    policy = PolicyEngine(load_watchlist(tmp_path / "missing.yaml"))
+    async with SafeHttpFetcher(policy=policy, transport=httpx.MockTransport(lambda _req: httpx.Response(404))) as fetcher:
+        online_oracle = OracleClient(local_index_path=index_db, fetcher=fetcher, online=True)
+        unindexed = await online_oracle.check_retraction_oracle(doi="10.5555/brand-new-unindexed")
+        assert unindexed.status == "UNKNOWN"
+        assert unindexed.verification_confidence == "unverified"
+        assert unindexed.fallback_used is False
+
+    # UTF-8 BOM CSV sync + Reinstatement deletes stale previously-indexed retraction row!
+    bom_csv_add = (
+        "\ufeffOriginalPaperDOI,Title,Author,RetractionNature,RetractionDate,Reason,OriginalPaperDate\n"
+        "10.5555/bom-reinstated,Temporary Retraction,A. Tester,Retraction,2026-01-01,Review,2025\n"
+    )
+    assert sync_retraction_index_from_csv(bom_csv_add, index_db) == 1
+    offline_oracle = OracleClient(local_index_path=index_db, online=False)
+    assert offline_oracle.lookup_local_index(doi="10.5555/bom-reinstated") is not None
+
+    bom_csv_reinstate = (
+        "\ufeffOriginalPaperDOI,Title,Author,RetractionNature,RetractionDate,Reason,OriginalPaperDate\n"
+        "10.5555/bom-reinstated,Temporary Retraction,A. Tester,Reinstatement,2026-06-01,Reinstated,2025\n"
+    )
+    sync_retraction_index_from_csv(bom_csv_reinstate, index_db)
+    assert offline_oracle.lookup_local_index(doi="10.5555/bom-reinstated") is None
