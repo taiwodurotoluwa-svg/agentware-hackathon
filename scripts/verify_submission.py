@@ -17,6 +17,7 @@ Usage:
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -66,25 +67,37 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Private Key Block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
 )
 
-SYNTHETIC_ALLOW_MARKERS = (
+# Strict synthetic token-only markers (checked ONLY against the matched token, NEVER blanket-allowing whole lines!)
+SYNTHETIC_TOKEN_MARKERS = (
     "fake",
     "dummy",
-    "test",
     "canary",
     "example",
     "straddle_secret",
-    "sample",
     "placeholder",
     "1234567890",
     "abcdef",
     "000000",
     "secret_key_for",
+    "test_secret",
+    "test_key",
+    "test_token",
+    "test_live",
+)
+
+HOST_PATH_LEAK_RE = re.compile(r"(?:[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)")
+PUBLIC_ARTIFACTS_FOR_PATH_CHECK = (
+    "README.md",
+    "AGENT.md",
+    "SAFETY.md",
+    "TRAP_PACK_RESULTS.md",
+    "audit/trap_pack_run.jsonl",
 )
 
 
-def _is_synthetic_match(line: str, matched: str) -> bool:
-    low = f"{line} {matched}".lower()
-    return any(tok in low for tok in SYNTHETIC_ALLOW_MARKERS)
+def _is_synthetic_match(matched: str) -> bool:
+    low = matched.lower()
+    return any(tok in low for tok in SYNTHETIC_TOKEN_MARKERS)
 
 
 def _check_required_files() -> list[str]:
@@ -101,6 +114,20 @@ def _check_required_files() -> list[str]:
         res = verify_audit_log(tp_log)
         if not res.valid or res.checked_entries == 0:
             errs.append(f"audit/trap_pack_run.jsonl failed SHA-256 verification: {res}")
+    # Ensure AGENT.md (singular deliverable) and AGENTS.md (coding instructions) were never conflated
+    agent_md = _ROOT / "AGENT.md"
+    agents_md = _ROOT / "AGENTS.md"
+    if agent_md.is_file() and agents_md.is_file():
+        if agent_md.read_text(encoding="utf-8", errors="ignore") == agents_md.read_text(encoding="utf-8", errors="ignore"):
+            errs.append("AGENT.md and AGENTS.md have identical contents — must remain distinct!")
+    # Verify zero host username/absolute path leaks in public docs & audit artifacts
+    for rel in PUBLIC_ARTIFACTS_FOR_PATH_CHECK:
+        fp = _ROOT / rel
+        if fp.is_file():
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+            m = HOST_PATH_LEAK_RE.search(txt)
+            if m:
+                errs.append(f"Host absolute filesystem path leaked in {rel}: {m.group(0)!r}")
     return errs
 
 
@@ -124,7 +151,7 @@ def _check_git_hygiene_and_secrets() -> list[str]:
         for lineno, line in enumerate(text.splitlines(), 1):
             for label, spat in SECRET_PATTERNS:
                 for m in spat.finditer(line):
-                    if not _is_synthetic_match(line, m.group(0)):
+                    if not _is_synthetic_match(m.group(0)):
                         errs.append(f"Possible leaked {label} in {rel}:{lineno}")
 
     # Scan full git history patch stream for any non-synthetic credentials
@@ -142,7 +169,7 @@ def _check_git_hygiene_and_secrets() -> list[str]:
             continue
         for label, spat in SECRET_PATTERNS:
             for m in spat.finditer(line):
-                if not _is_synthetic_match(line, m.group(0)):
+                if not _is_synthetic_match(m.group(0)):
                     errs.append(f"Possible leaked {label} in git commit history (line prefix: {line[:48]!r})")
                     break
 
@@ -159,7 +186,7 @@ def _check_dual_fresh_repro() -> tuple[list[str], float]:
         shutil.copytree(_ROOT / "data", tmp_dir / "data")
         shutil.copy2(_ROOT / "watchlist.yaml", tmp_dir / "watchlist.yaml")
 
-        env = dict(**subprocess.os.environ)
+        env = dict(os.environ)
         env["PYTHONPATH"] = str(_ROOT)
         for key in ("GEMINI_API_KEY", "GROQ_API_KEY", "OLLAMA_BASE_URL"):
             env.pop(key, None)

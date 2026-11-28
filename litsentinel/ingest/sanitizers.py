@@ -1313,6 +1313,15 @@ def parse_transcript_file(path: Path) -> dict[str, Any]:
             if ln.strip() and "-->" not in ln and not ln.strip().isdigit()
         ]
         turns_text = "\n".join(lines)
+    elif ext == ".md":
+        # Strip HTML comments (<!-- ... -->) and embedded hidden HTML/script/on* traps inside Markdown notes!
+        if "<!--" in raw_text or re.search(r"</?[a-zA-Z][^>\n]*>", raw_text):
+            md_html = parse_html_content(raw_text, location_prefix="markdown")
+            turns_text = md_html["clean_text"]
+            pre_stripped = list(md_html["stripped_payloads"])
+            for sp in pre_stripped:
+                if sp.get("raw_text"):
+                    extra_hidden_texts.append(str(sp["raw_text"]))
 
     if len(turns_text.encode("utf-8", errors="ignore")) > MAX_EXTRACTED_TEXT_BYTES:
         return _quarantined_error(

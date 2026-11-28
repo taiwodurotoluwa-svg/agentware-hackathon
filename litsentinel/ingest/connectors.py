@@ -35,6 +35,7 @@ SUPPORTED_EXT_TO_MODALITY: dict[str, str] = {
     ".html": "webpage",
     ".htm": "webpage",
     ".txt": "transcript",
+    ".md": "transcript",
     ".vtt": "transcript",
     ".srt": "transcript",
     ".json": "transcript",

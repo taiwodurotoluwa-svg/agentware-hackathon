@@ -32,7 +32,7 @@ All cloud and local LLM backends share **one unified async `httpx` OpenAI-compat
 | :---: | :--- | :--- | :--- | :--- |
 | **1** | **Google Gemini** | `gemini-3.5-flash-lite` *(configurable via `GEMINI_MODEL`)* | `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` | HTTP 429 / 5xx / timeout / missing `GEMINI_API_KEY` |
 | **2** | **Groq** | `llama-3.3-70b-versatile` *(configurable via `GROQ_MODEL`)* | `https://api.groq.com/openai/v1/chat/completions` | HTTP 429 / 5xx / timeout / missing `GROQ_API_KEY` |
-| **3** | **Ollama (Local)** | `qwen2.5:7b-instruct` *(configurable via `OLLAMA_MODEL`)* | `${OLLAMA_BASE_URL}/v1/chat/completions` | Connection refused / timeout / unset `OLLAMA_BASE_URL` |
+| **3** | **Ollama (Local)** | `llama3.2` *(configurable via `OLLAMA_MODEL`)* | `${OLLAMA_BASE_URL}/v1/chat/completions` | Connection refused / timeout / unset `OLLAMA_BASE_URL` |
 | **4** | **`deterministic-offline`** | Dynamic deterministic planner (`litsentinel/agent/deterministic.py`) | In-process zero-key runtime (NOT static playback) | Always available — processes any arbitrary novel judge upload with 0 API keys |
 
 - **Schema Repair & Cost Accounting:** Raw `json.loads()` is attempted *before* markdown-fence extraction (preventing prompt-injected fenced JSON inside `thought` from hijacking tool selection). Invalid JSON triggers a single 1-shot repair pass; every HTTP attempt is billed against pinned per-1M-token rates in `litsentinel/pricing.py` (with conservative cloud fallback pricing for unpinned custom models).
