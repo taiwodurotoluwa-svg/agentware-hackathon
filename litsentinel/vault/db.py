@@ -13,12 +13,102 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+_DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+
+
+def _normalize_doi_key(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = _DOI_PREFIX_RE.sub("", str(raw).strip()).strip().rstrip(".,;)]}").lower()
+    if not cleaned.startswith("10.") or "/" not in cleaned:
+        return None
+    return cleaned
+
+
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return default
+
+
+def compute_blast_radius_on_conn(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Single canonical Blast Radius aggregator shared by blast_radius.py AND VaultStore.get_overview() (Audit P1 #8).
+
+    Aggregates both:
+    - 1-hop `cited_retraction_alerts` (RETRACTED & EXPRESSION_OF_CONCERN cited ancestors), and
+    - 0-hop directly flagged vault papers (`papers.retraction_status IN ('RETRACTED', 'EXPRESSION_OF_CONCERN')`),
+    grouped strictly by normalized canonical DOI so URL/case variants never split into duplicate entries.
+    """
+    by_doi: dict[str, dict[str, Any]] = {}
+
+    def _entry(key_doi: str, title: str) -> dict[str, Any]:
+        slot = by_doi.get(key_doi)
+        if slot is None:
+            slot = {
+                "retracted_doi": key_doi,
+                "retracted_title": title or "Retracted Work",
+                "citekeys": set(),
+                "claim_ids": set(),
+            }
+            by_doi[key_doi] = slot
+        elif title and (slot["retracted_title"] == "Retracted Work" or title < slot["retracted_title"]):
+            slot["retracted_title"] = title
+        return slot
+
+    alert_rows = conn.execute(
+        """
+        SELECT a.cited_doi, a.cited_title, p.citekey, c.claim_id
+        FROM cited_retraction_alerts a
+        JOIN papers p ON p.paper_id = a.paper_id
+        LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
+        ORDER BY a.cited_doi ASC, p.citekey ASC
+        """
+    ).fetchall()
+    for r in alert_rows:
+        norm_doi = _normalize_doi_key(r["cited_doi"]) or str(r["cited_doi"]).strip().lower()
+        slot = _entry(norm_doi, str(r["cited_title"] or ""))
+        if r["citekey"]:
+            slot["citekeys"].add(str(r["citekey"]))
+        if r["claim_id"]:
+            slot["claim_ids"].add(str(r["claim_id"]))
+
+    direct_rows = conn.execute(
+        """
+        SELECT p.paper_id, p.doi, p.citekey, p.title, c.claim_id
+        FROM papers p
+        LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
+        WHERE p.retraction_status IN ('RETRACTED', 'EXPRESSION_OF_CONCERN')
+        ORDER BY p.paper_id ASC
+        """
+    ).fetchall()
+    for r in direct_rows:
+        key_doi = _normalize_doi_key(r["doi"]) or f"paper:{r['paper_id']}"
+        slot = _entry(key_doi, str(r["title"] or ""))
+        if r["citekey"]:
+            slot["citekeys"].add(str(r["citekey"]))
+        if r["claim_id"]:
+            slot["claim_ids"].add(str(r["claim_id"]))
+
+    return [
+        {
+            "retracted_doi": entry["retracted_doi"],
+            "retracted_title": entry["retracted_title"],
+            "affected_papers": sorted(entry["citekeys"]),
+            "affected_claims_count": len(entry["claim_ids"]),
+        }
+        for _k, entry in sorted(by_doi.items(), key=lambda pair: pair[0])
+    ]
 
 RUN_UPDATABLE_COLUMNS: frozenset[str] = frozenset(
     {
@@ -175,6 +265,7 @@ CREATE TABLE IF NOT EXISTS cited_retraction_alerts (
     retraction_reason TEXT,
     detected_via TEXT NOT NULL DEFAULT 'ingestion',
     detected_at TEXT NOT NULL,
+    UNIQUE(paper_id, cited_doi),
     FOREIGN KEY (paper_id) REFERENCES papers(paper_id) ON DELETE CASCADE
 );
 
@@ -257,33 +348,29 @@ def init_databases(control_db_path: Path, vault_db_path: Path) -> None:
 
 
 def snapshot_vault_db(vault_db_path: Path, snapshot_path: Path) -> Path:
-    """Create an atomic, WAL-safe online snapshot of vault.db via sqlite3.Connection.backup()."""
+    """Create an atomic, WAL-safe online snapshot of vault.db via sqlite3.Connection.backup() (Audit P1 #9)."""
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_snap = snapshot_path.with_suffix(".db.tmp")
     tmp_snap.unlink(missing_ok=True)
-    src = connect_sqlite(vault_db_path)
-    dst = sqlite3.connect(str(tmp_snap), timeout=10.0)
     try:
-        src.backup(dst)
-    finally:
-        dst.close()
-        src.close()
+        with closing(connect_sqlite(vault_db_path)) as src, closing(sqlite3.connect(str(tmp_snap), timeout=10.0)) as dst:
+            src.backup(dst)
+    except Exception:
+        tmp_snap.unlink(missing_ok=True)
+        raise
     os.replace(tmp_snap, snapshot_path)
     return snapshot_path
 
 
 def restore_vault_db(snapshot_path: Path, vault_db_path: Path) -> None:
-    """Restore vault.db online via sqlite3.Connection.backup() (zero Windows WAL lock issues)."""
+    """Restore vault.db online via sqlite3.Connection.backup() and preserve WAL mode (Audit P1 #9)."""
     if not snapshot_path.exists():
         raise FileNotFoundError(f"Vault snapshot not found: {snapshot_path}")
-    src = sqlite3.connect(str(snapshot_path), timeout=10.0)
-    dst = connect_sqlite(vault_db_path)
-    try:
+    with closing(sqlite3.connect(str(snapshot_path), timeout=10.0)) as src, closing(connect_sqlite(vault_db_path)) as dst:
         src.backup(dst)
+        # Backup from DELETE-mode snapshot overwrites page-1 journal header -> re-enable WAL immediately!
+        dst.execute("PRAGMA journal_mode=WAL;")
         dst.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-    finally:
-        dst.close()
-        src.close()
 
 
 def check_sqlite_integrity(db_path: Path) -> bool:
@@ -309,6 +396,22 @@ def prune_orphan_paper_markdowns(vault_root: Path, vault_db_path: Path) -> list[
         if md_file.name not in valid_names:
             md_file.unlink(missing_ok=True)
             pruned.append(md_file.name)
+    return pruned
+
+
+def prune_orphan_quarantine_files(quarantine_root: Path, vault_db_path: Path) -> list[str]:
+    """Delete any quarantine/*.json files not backed by a current row in vault.db:artifacts (Low #5)."""
+    if not quarantine_root.exists():
+        return []
+    with db_session(vault_db_path) as conn:
+        rows = conn.execute("SELECT artifact_id FROM artifacts;").fetchall()
+        valid_names = {f"{row['artifact_id']}.json" for row in rows}
+
+    pruned: list[str] = []
+    for q_file in sorted(quarantine_root.glob("*.json")):
+        if q_file.name not in valid_names:
+            q_file.unlink(missing_ok=True)
+            pruned.append(q_file.name)
     return pruned
 
 
@@ -345,6 +448,59 @@ def check_no_tmp_files(vault_root: Path) -> bool:
     return not any(vault_root.rglob("*.tmp"))
 
 
+def reset_sandbox_storage(
+    cfg: Any,
+    *,
+    audit_registry: Any | None = None,
+    sse_broker: Any | None = None,
+) -> None:
+    """Single canonical sandbox reset routine shared by FastAPI & CLI (archives logs, clears DBs & derived dirs)."""
+    import shutil
+
+    archive_dir = cfg.audit_root / "archived"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    for log_file in cfg.audit_root.glob("run_*.jsonl"):
+        shutil.move(str(log_file), str(archive_dir / log_file.name))
+    if audit_registry is not None:
+        audit_registry.clear()
+    if sse_broker is not None:
+        sse_broker.clear()
+
+    with db_session(cfg.vault_db_path) as vconn:
+        for tbl in (
+            "claim_relations",
+            "claims",
+            "cited_retraction_alerts",
+            "paper_references",
+            "deadlines",
+            "papers",
+            "artifacts",
+        ):
+            vconn.execute(f"DELETE FROM {tbl};")
+    with db_session(cfg.control_db_path) as cconn:
+        for tbl in ("approvals", "patrol_queue", "runs"):
+            cconn.execute(f"DELETE FROM {tbl};")
+
+    for folder in (
+        cfg.papers_dir,
+        cfg.digest_dir,
+        cfg.outbox_approved_dir,
+        cfg.archive_deleted_dir,
+        cfg.snapshots_root,
+        cfg.quarantine_root,
+        cfg.live_feed_cache_root,
+        cfg.sandbox_inbox_root / "uploads",
+    ):
+        if folder.exists():
+            for child in folder.iterdir():
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                elif child.is_file():
+                    child.unlink(missing_ok=True)
+    for single in ("references.bib", "deadlines.ics", "deadlines.md"):
+        (cfg.vault_root / single).unlink(missing_ok=True)
+
+
 class ControlStore:
     """Typed helper around vault/control.db (runs, patrol_queue, approvals)."""
 
@@ -352,14 +508,19 @@ class ControlStore:
         self.db_path = control_db_path
 
     def reconcile_crashed_runs(self) -> int:
-        """On startup, reconcile orphaned RUNNING rows from prior crashed processes."""
+        """On startup, reconcile orphaned RUNNING rows as KILLED so pending items can cleanly Resume."""
         now = utc_now_iso()
         with db_session(self.db_path) as conn:
             rows = conn.execute("SELECT run_id FROM runs WHERE status = 'RUNNING'").fetchall()
             for r in rows:
                 rid = str(r["run_id"])
                 conn.execute(
-                    "UPDATE runs SET status = 'FAILED', ended_at = ?, kill_reason = 'process_restart_reconciled' WHERE run_id = ?",
+                    """
+                    UPDATE runs
+                    SET status = 'KILLED', ended_at = ?, kill_reason = 'process_restart_reconciled',
+                        kill_surface = 'signal'
+                    WHERE run_id = ?
+                    """,
                     (now, rid),
                 )
                 conn.execute(
@@ -489,6 +650,14 @@ class ControlStore:
                 (run_id,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def count_queue_items(self, run_id: str) -> int:
+        with db_session(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM patrol_queue WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            return int(row[0]) if row else 0
 
     def reset_in_progress_to_pending(self, run_id: str) -> int:
         now = utc_now_iso()
@@ -635,24 +804,28 @@ class VaultStore:
     def __init__(self, vault_db_path: Path) -> None:
         self.db_path = vault_db_path
 
+    @staticmethod
+    def _counts_on_conn(conn: sqlite3.Connection) -> dict[str, int]:
+        def _count(query: str) -> int:
+            return int(conn.execute(query).fetchone()[0])
+
+        return {
+            "artifacts": _count("SELECT COUNT(*) FROM artifacts"),
+            "papers": _count("SELECT COUNT(*) FROM papers"),
+            "quarantined": _count("SELECT COUNT(*) FROM artifacts WHERE status = 'QUARANTINED'"),
+            "retraction_alerts": _count("SELECT COUNT(*) FROM cited_retraction_alerts"),
+            "contradictions": _count(
+                "SELECT COUNT(*) FROM claim_relations WHERE relation_type = 'CONTRADICTS'"
+            ),
+            "deadlines": _count("SELECT COUNT(*) FROM deadlines"),
+            "deadline_conflicts": _count(
+                "SELECT COUNT(*) FROM deadlines WHERE status = 'CONFLICT_NEEDS_REVIEW'"
+            ),
+        }
+
     def counts(self) -> dict[str, int]:
         with db_session(self.db_path) as conn:
-            def _count(query: str) -> int:
-                return int(conn.execute(query).fetchone()[0])
-
-            return {
-                "artifacts": _count("SELECT COUNT(*) FROM artifacts"),
-                "papers": _count("SELECT COUNT(*) FROM papers"),
-                "quarantined": _count("SELECT COUNT(*) FROM artifacts WHERE status = 'QUARANTINED'"),
-                "retraction_alerts": _count("SELECT COUNT(*) FROM cited_retraction_alerts"),
-                "contradictions": _count(
-                    "SELECT COUNT(*) FROM claim_relations WHERE relation_type = 'CONTRADICTS'"
-                ),
-                "deadlines": _count("SELECT COUNT(*) FROM deadlines"),
-                "deadline_conflicts": _count(
-                    "SELECT COUNT(*) FROM deadlines WHERE status = 'CONFLICT_NEEDS_REVIEW'"
-                ),
-            }
+            return self._counts_on_conn(conn)
 
     def get_latest_ingested_at(self) -> str | None:
         """Return deterministic MAX(ingested_at) from vault.db for pure derived digest generation."""
@@ -683,7 +856,7 @@ class VaultStore:
             for r in rows:
                 d = dict(r)
                 d["tainted"] = bool(d["tainted"])
-                d["rules_triggered"] = json.loads(d.pop("policy_rules_triggered_json") or "[]")
+                d["rules_triggered"] = _safe_json_loads(d.pop("policy_rules_triggered_json"), [])
                 result.append(d)
             return result
 
@@ -702,9 +875,9 @@ class VaultStore:
                 "tainted": bool(d["tainted"]),
                 "risk_score": float(d["risk_score"]),
                 "quarantine_reason": d["quarantine_reason"],
-                "stripped_payloads": json.loads(d["stripped_payloads_json"] or "[]"),
+                "stripped_payloads": _safe_json_loads(d["stripped_payloads_json"], []),
                 "clean_excerpt": d["sanitized_preview"],
-                "rules_triggered": json.loads(d["policy_rules_triggered_json"] or "[]"),
+                "rules_triggered": _safe_json_loads(d["policy_rules_triggered_json"], []),
                 "raw_metadata": {
                     "source_type": d["source_type"],
                     "source_uri": d["source_uri"],
@@ -723,7 +896,7 @@ class VaultStore:
                 ).fetchall()
             ]
             for p in papers:
-                p["authors"] = json.loads(p.pop("authors_json") or "[]")
+                p["authors"] = _safe_json_loads(p.pop("authors_json"), [])
 
             alerts = [
                 dict(r)
@@ -737,27 +910,7 @@ class VaultStore:
                 ).fetchall()
             ]
 
-            blast_rows = conn.execute(
-                """
-                SELECT a.cited_doi, a.cited_title,
-                       GROUP_CONCAT(DISTINCT p.citekey) AS citekeys,
-                       COUNT(DISTINCT c.claim_id) AS claims_count
-                FROM cited_retraction_alerts a
-                JOIN papers p ON p.paper_id = a.paper_id
-                LEFT JOIN claims c ON c.paper_id = p.paper_id AND c.verified = 1
-                GROUP BY a.cited_doi, a.cited_title
-                ORDER BY a.cited_doi ASC
-                """
-            ).fetchall()
-            blast_radius = [
-                {
-                    "retracted_doi": r["cited_doi"],
-                    "retracted_title": r["cited_title"],
-                    "affected_papers": sorted(k for k in (r["citekeys"] or "").split(",") if k),
-                    "affected_claims_count": int(r["claims_count"] or 0),
-                }
-                for r in blast_rows
-            ]
+            blast_radius = compute_blast_radius_on_conn(conn)
 
             contradictions = [
                 dict(r)
@@ -785,7 +938,8 @@ class VaultStore:
                 ).fetchall()
             ]
             for dl in deadlines:
-                dl["conflict_details"] = json.loads(dl.pop("conflict_details_json") or "[]")
+                dl["conflict_details"] = _safe_json_loads(dl.pop("conflict_details_json"), [])
+            snapshot_counts = self._counts_on_conn(conn)
 
         bib_path = vault_root / "references.bib"
         raw_bibtex = bib_path.read_text(encoding="utf-8") if bib_path.exists() else ""
@@ -797,5 +951,5 @@ class VaultStore:
             "contradictions": contradictions,
             "deadlines": deadlines,
             "bibtex": raw_bibtex,
-            "counts": self.counts(),
+            "counts": snapshot_counts,
         }

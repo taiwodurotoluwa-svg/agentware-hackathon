@@ -244,7 +244,25 @@ def verify_audit_log(
     expected_run_id = str(entries[0].get("run_id", ""))
 
     for idx, entry in enumerate(entries):
-        seq = int(entry.get("seq", -1))
+        raw_seq = entry.get("seq")
+        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int):
+            try:
+                if isinstance(raw_seq, bool) or raw_seq is None:
+                    raise ValueError("non-int seq")
+                seq = int(raw_seq)
+            except (TypeError, ValueError):
+                return AuditVerifyResponse(
+                    valid=False,
+                    checked_entries=len(entries),
+                    broken_at_seq=idx,
+                    expected_hash=f"seq:{idx}",
+                    computed_hash=f"invalid_seq:{raw_seq!r}",
+                    cascading_invalid_count=len(entries) - idx,
+                    head_hash=str(entries[-1].get("entry_hash")),
+                    simulated=simulated,
+                )
+        else:
+            seq = raw_seq
         recorded_hash = str(entry.get("entry_hash", ""))
         recorded_prev = str(entry.get("prev_hash", ""))
         entry_run_id = str(entry.get("run_id", ""))

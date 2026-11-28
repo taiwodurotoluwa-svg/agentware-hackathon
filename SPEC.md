@@ -156,7 +156,7 @@ Instead of a rigid `if/elif` pipeline, for each non-quarantined item popped from
 
 ### 4.3 Unified OpenAI-Compatible Async Client & Transparent 3-Tier Runtime
 To eliminate 3 incompatible vendor SDKs and guarantee `<50ms` socket cancellation via `asyncio.Task.cancel()` on Kill Switch, LitSentinel uses **ONE single ~80-line async `httpx` OpenAI-compatible Chat Completions client** across all 3 LLM providers:
-- **Gemini:** `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` (`gemini-2.5-flash`)
+- **Gemini:** `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` (`gemini-3.5-flash-lite` default; `gemini-3.8-flash` also priced)
 - **Groq:** `https://api.groq.com/openai/v1/chat/completions` (`llama-3.3-70b-versatile`)
 - **Ollama:** `http://localhost:11434/v1/chat/completions` (`llama3.2` / `qwen2.5:7b`)
 

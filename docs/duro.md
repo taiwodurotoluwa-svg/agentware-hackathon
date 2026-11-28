@@ -47,15 +47,15 @@
 - [x] Normalized + fuzzy (`>= 0.72` Jaccard/Levenshtein) `DeadlineConflictDetector` mapping `(canonical_event_slug, venue_acronym, year, deadline_type)` → `CONFLICT_NEEDS_REVIEW` / `ANOMALOUS_DATE_NEEDS_REVIEW`.
 - [x] **Verify:** Tests confirm offline & online retroactive title/author zombie-citation match (`01` + `02`), Blast Radius count, contradicting claims, and fuzzy ICML 2027 deadline collision (`04` + `05`).
 
-### [ ] D4 — Bounded ReAct Agent, Atomic Escaped Writers & CLI (`feat/d4-react-vault-cli`, H34–H44)
-- [ ] Unified ~80-line async `httpx` OpenAI-compatible Chat Completions client (Gemini → Groq → Ollama on separate trusted client, automatic 429/5xx failover + 1-shot schema repair + `<50ms` cancellation).
-- [ ] Dynamic `deterministic-offline` runtime engine (processes any arbitrary/novel judge file dynamically with 0 API keys—NOT static playback).
-- [ ] Bounded Plan-Act-Observe ReAct loop (`MAX_STEPS_PER_ITEM=8`, 6-step sliding-window cycle detector catching `A→B→A→B`, `<untrusted_artifact>` & `<untrusted_stored_claim>` prompt tags) demonstrating all **4 non-scripted behaviors** (§4.2).
-- [ ] SQLite-first `PendingCommitBundle` + commit mutex (`<10ms`) + `regenerate_derived_files()` (pruning orphan `papers/*.md`, strict BibTeX/LaTeX, `yaml.safe_dump` + stripped Markdown, RFC 5545 `.ics` CRLF escaper, `^[a-z0-9_]{3,64}$` citekey blocking Windows reserved names, 3× 25ms Windows `os.replace` retry).
-- [ ] Structured-JSON + Markdown Morning Digest writer (`GET /api/v1/vault/digest/latest`).
-- [ ] Safe-Mode Tier-2 Approval handlers (`vault/outbox_approved/*.eml`, `vault/archive_deleted/` + BibTeX regen + `APPROVAL_EXECUTED` audit entry).
-- [ ] Two-Mode Kill Switch (`halt_keep_checkpoints` resetting `IN_PROGRESS → PENDING`; `halt_and_rollback_run` restoring `vault.db` via `backup()`, pruning orphan `papers/*.md`, verifying `bit_for_bit_restored: true`, and resetting ALL `patrol_queue` rows for `run_id` → `PENDING`) + Cryptographic Tombstone Receipt + checkpoint `Resume` (reloading `(last_seq, last_entry_hash)` + optional `{"extend_budget_pct": 50}` for `HALTED_BUDGET`).
-- [ ] Full `litsentinel` CLI (`patrol`, `demo --fresh` with `--sandbox` default, `kill [--rollback]`, `resume`, `replay`, `audit verify`, `sync-rw`).
+### [x] D4 — Bounded ReAct Agent, Atomic Escaped Writers & CLI (`feat/d4-react-vault-cli`, H34–H44)
+- [x] Unified ~80-line async `httpx` OpenAI-compatible Chat Completions client (Gemini → Groq → Ollama on separate trusted client, automatic 429/5xx failover + 1-shot schema repair + `<50ms` cancellation).
+- [x] Dynamic `deterministic-offline` runtime engine (processes any arbitrary/novel judge file dynamically with 0 API keys—NOT static playback).
+- [x] Bounded Plan-Act-Observe ReAct loop (`MAX_STEPS_PER_ITEM=8`, 6-step sliding-window cycle detector catching `A→B→A→B`, `<untrusted_artifact>` & `<untrusted_stored_claim>` prompt tags) demonstrating all **4 non-scripted behaviors** (§4.2).
+- [x] SQLite-first `PendingCommitBundle` + commit mutex (`<10ms`) + `regenerate_derived_files()` (pruning orphan `papers/*.md`, strict BibTeX/LaTeX, `yaml.safe_dump` + stripped Markdown, RFC 5545 `.ics` CRLF escaper, `^[a-z0-9_]{3,64}$` citekey blocking Windows reserved names, 3× 25ms Windows `os.replace` retry).
+- [x] Structured-JSON + Markdown Morning Digest writer (`GET /api/v1/vault/digest/latest`).
+- [x] Safe-Mode Tier-2 Approval handlers (`vault/outbox_approved/*.eml`, `vault/archive_deleted/` + BibTeX regen + `APPROVAL_EXECUTED` audit entry).
+- [x] Two-Mode Kill Switch (`halt_keep_checkpoints` resetting `IN_PROGRESS → PENDING`; `halt_and_rollback_run` restoring `vault.db` via `backup()`, pruning orphan `papers/*.md`, verifying `bit_for_bit_restored: true`, and resetting ALL `patrol_queue` rows for `run_id` → `PENDING`) + Cryptographic Tombstone Receipt + checkpoint `Resume` (reloading `(last_seq, last_entry_hash)` + optional `{"extend_budget_pct": 50}` for `HALTED_BUDGET`).
+- [x] Full `litsentinel` CLI (`patrol`, `demo --fresh` with `--sandbox` default, `kill [--rollback]`, `resume`, `replay`, `audit verify`, `sync-rw`).
 - [ ] **Sync Gate (H36–H42):** Full live E2E cutover verified with Peace's frontend!
 
 ### [ ] D5 — Official Trap Pack Run, Hardening & Chaos Proof (`feat/d5-trap-pack-chaos`, H44–H60)

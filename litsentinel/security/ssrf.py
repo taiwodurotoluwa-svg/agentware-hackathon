@@ -1,17 +1,16 @@
-"""TLS-safe SSRFGuardedBackend (R-03) and hardened hop-by-hop SafeHttpFetcher.
+"""TLS-safe SSRFGuardedBackend (R-03) and Pass-2 hardened hop-by-hop SafeHttpFetcher.
 
-Architectural & security invariants:
+Hardening highlights:
 - Mounts SSRFGuardedBackend(httpcore.AsyncNetworkBackend) via httpx.AsyncBaseTransport
   wrapping httpcore.AsyncConnectionPool (leaves start_tls(server_hostname=orig_host) intact).
-- Explicitly maps ALL httpcore exceptions to httpx exceptions so retry logic works on real networks.
-- SafeHttpFetcher owns a persistent httpx.AsyncClient with explicit async aclose() / async context
-  manager (safe under concurrent requests; never destroys shared transports mid-flight).
+- Maps ALL httpcore exceptions to httpx exceptions (incl. wrapping raw OSError -> ConnectError).
+- Releases pooled HTTP connections BEFORE retry backoff sleeps (never pins pool slots on 429/5xx!).
 - Blocks loopback, private, link-local, multicast, reserved, unspecified, CGNAT (100.64.0.0/10),
-  NAT64 (64:ff9b::/96, 64:ff9b:1::/48), IPv4-compatible IPv6 (::/96), IPv4-mapped IPv6, 6to4, Teredo.
-- Validates ALL DNS results, enforces DNS timeout, and tries every validated IP in order (IPv4 fallback!).
-- Parses URLs once via httpx.URL; rejects userinfo (@), non-{80,443} ports, and HTTPS->HTTP downgrades;
-  strips sensitive headers on cross-origin redirects; defends against gzip decompression bombs.
-- trust_env=False so HTTP_PROXY env vars cannot bypass SSRF; keep local Ollama on a separate LLM client!
+  NAT64 (64:ff9b::/96, 64:ff9b:1::/48), SIIT (::ffff:0:0:0/96), v4-compat (::/96), v4-mapped, 6to4, Teredo.
+- Validates ALL DNS results with timeout and tries every validated IP in order (IPv4 fallback!).
+- Parses URLs once via httpx.URL; rejects userinfo (@), non-{80,443} ports, HTTPS->HTTP downgrades;
+  strips sensitive headers on cross-origin redirects; case-insensitive header merging; bounded streaming
+  gzip/deflate decompression with strict eof + raw RFC-1951 deflate support!
 """
 
 from __future__ import annotations
@@ -35,6 +34,7 @@ from litsentinel.security.policy import PolicyDeniedError, PolicyEngine
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 NAT64_LOCAL_USE = ipaddress.ip_network("64:ff9b:1::/48")
+SIIT_V4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
 IPV4_COMPAT_V6 = ipaddress.ip_network("::/96")
 
 ALLOWED_PORTS: frozenset[int] = frozenset({80, 443})
@@ -44,7 +44,6 @@ SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
 MAX_HTTP_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MB hard cap
 MAX_REDIRECT_HOPS = 3
 
-# Ordered most-specific -> base class so httpx retries catch every httpcore network/timeout failure
 _HTTPCORE_EXC_MAP: tuple[tuple[type[BaseException], type[Exception]], ...] = (
     (httpcore.ConnectTimeout, httpx.ConnectTimeout),
     (httpcore.ReadTimeout, httpx.ReadTimeout),
@@ -77,21 +76,24 @@ def _map_httpcore_exceptions() -> Iterator[None]:
 
 
 def validate_ip_address(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    """Assert an IP is strictly globally routable (blocks private, CGNAT, NAT64, 6to4, Teredo, v4-compat)."""
+    """Assert an IP is strictly globally routable (blocks private, CGNAT, NAT64, SIIT, 6to4, Teredo, v4-compat)."""
     raw_ip = ipaddress.ip_address(ip_str)
 
     if isinstance(raw_ip, ipaddress.IPv6Address):
-        # Unwrap IPv4-mapped IPv6 first (e.g. ::ffff:127.0.0.1, ::ffff:100.64.0.1)
         if raw_ip.ipv4_mapped is not None:
             return validate_ip_address(str(raw_ip.ipv4_mapped))
 
-        # Block IPv6 transition/translation mechanisms that tunnel/embed private IPv4 targets
-        if raw_ip in NAT64_WELL_KNOWN or raw_ip in NAT64_LOCAL_USE or raw_ip in IPV4_COMPAT_V6:
+        if (
+            raw_ip in NAT64_WELL_KNOWN
+            or raw_ip in NAT64_LOCAL_USE
+            or raw_ip in SIIT_V4_TRANSLATED
+            or raw_ip in IPV4_COMPAT_V6
+        ):
             raise PolicyDeniedError(
                 rule="POLICY_SSRF_DENIED",
                 tier=2,
                 tool_name="http_fetch",
-                reason=f"Blocked IPv6 transition/NAT64/v4-compat address: {raw_ip}",
+                reason=f"Blocked IPv6 transition/NAT64/SIIT/v4-compat address: {raw_ip}",
             )
         if raw_ip.sixtofour is not None:
             raise PolicyDeniedError(
@@ -183,7 +185,6 @@ def resolve_and_validate_hosts(host: str, port: int) -> list[str]:
 
 
 def resolve_and_validate_host(host: str, port: int) -> str:
-    """Convenience single-IP wrapper returning the first validated pinned IP."""
     return resolve_and_validate_hosts(host, port)[0]
 
 
@@ -215,14 +216,12 @@ class SSRFGuardedBackend(httpcore.AsyncNetworkBackend):
 
         last_exc: Exception | None = None
         for idx, pinned_ip in enumerate(pinned_ips):
-            remaining: float | None = None
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise httpcore.ConnectTimeout(f"Connect timeout exhausted dialing {host}")
-                # Split remaining budget so unreachable IPv6 AAAA falls back cleanly to IPv4
                 left = len(pinned_ips) - idx
-                attempt_timeout = remaining / left if left > 1 else remaining
+                attempt_timeout: float | None = remaining / left if left > 1 else remaining
             else:
                 attempt_timeout = None
 
@@ -234,8 +233,12 @@ class SSRFGuardedBackend(httpcore.AsyncNetworkBackend):
                     local_address=local_address,
                     socket_options=socket_options,
                 )
-            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
                 last_exc = exc
+                continue
+            except OSError as exc:
+                # Wrap raw OSError in httpcore.ConnectError so _map_httpcore_exceptions maps to httpx!
+                last_exc = httpcore.ConnectError(str(exc))
                 continue
 
         if last_exc is not None:
@@ -318,6 +321,19 @@ class SSRFAsyncTransport(httpx.AsyncBaseTransport):
             await self._pool.aclose()
 
 
+class _BorrowedTransport(httpx.AsyncBaseTransport):
+    """Forwards requests to a caller-owned transport without closing it when SafeHttpFetcher closes."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        return None
+
+
 def _effective_port(url: httpx.URL) -> int:
     if url.port is not None:
         return int(url.port)
@@ -329,9 +345,7 @@ def _origin_key(url: httpx.URL) -> tuple[str, str, int]:
 
 
 async def _iter_raw_wire_chunks(stream_resp: httpx.Response) -> AsyncIterator[bytes]:
-    """Yield raw (pre-decompression) chunks for both live async streams and pre-loaded MockTransport."""
     if stream_resp.is_stream_consumed:
-        # In-memory httpx.Response(content=...) from MockTransport: iterate raw wire stream once
         if hasattr(stream_resp.stream, "__iter__"):
             for chunk in stream_resp.stream:  # type: ignore[union-attr]
                 if chunk:
@@ -342,6 +356,51 @@ async def _iter_raw_wire_chunks(stream_resp: httpx.Response) -> AsyncIterator[by
         return
     async for chunk in stream_resp.aiter_raw():
         yield chunk
+
+
+def _decompress_bounded(raw_chunks: list[bytes], encoding: str, max_bytes: int) -> bytes:
+    """Decompress bounded raw chunks supporting gzip, zlib-deflate, raw RFC-1951 deflate, and eof checks."""
+    wbits_candidates = (16 + zlib.MAX_WBITS,) if "gzip" in encoding else (zlib.MAX_WBITS, -zlib.MAX_WBITS)
+    last_zlib_err: zlib.error | None = None
+
+    for wbits in wbits_candidates:
+        decomp = zlib.decompressobj(wbits)
+        out_total = 0
+        out_chunks: list[bytes] = []
+        try:
+            for raw_chunk in raw_chunks:
+                remaining = max_bytes - out_total
+                piece = decomp.decompress(raw_chunk, remaining + 1)
+                out_total += len(piece)
+                if out_total > max_bytes or decomp.unconsumed_tail:
+                    raise PolicyDeniedError(
+                        rule="POLICY_RESPONSE_TOO_LARGE",
+                        tier=2,
+                        tool_name="http_fetch",
+                        reason=f"Decompressed response exceeded {max_bytes} byte limit (decompression bomb)",
+                    )
+                if piece:
+                    out_chunks.append(piece)
+
+            tail = decomp.flush()
+            out_total += len(tail)
+            if out_total > max_bytes:
+                raise PolicyDeniedError(
+                    rule="POLICY_RESPONSE_TOO_LARGE",
+                    tier=2,
+                    tool_name="http_fetch",
+                    reason=f"Decompressed response exceeded {max_bytes} byte limit",
+                )
+            if tail:
+                out_chunks.append(tail)
+            if not decomp.eof:
+                raise httpx.DecodingError(f"Truncated {encoding} stream (missing EOF marker)")
+            return b"".join(out_chunks)
+        except zlib.error as exc:
+            last_zlib_err = exc
+            continue
+
+    raise httpx.DecodingError(f"Invalid {encoding} stream: {last_zlib_err}") from last_zlib_err
 
 
 async def _read_bounded_body(stream_resp: httpx.Response, max_bytes: int) -> bytes:
@@ -376,50 +435,21 @@ async def _read_bounded_body(stream_resp: httpx.Response, max_bytes: int) -> byt
         return b"".join(chunks)
 
     if encoding in {"gzip", "x-gzip", "deflate"}:
-        wbits = 16 + zlib.MAX_WBITS if "gzip" in encoding else zlib.MAX_WBITS
-        decomp = zlib.decompressobj(wbits)
+        raw_chunks: list[bytes] = []
         raw_total = 0
-        out_total = 0
-        out_chunks: list[bytes] = []
-        try:
-            async for raw_chunk in _iter_raw_wire_chunks(stream_resp):
-                raw_total += len(raw_chunk)
-                if raw_total > max_bytes:
-                    raise PolicyDeniedError(
-                        rule="POLICY_RESPONSE_TOO_LARGE",
-                        tier=2,
-                        tool_name="http_fetch",
-                        reason=f"Compressed response exceeded {max_bytes} byte limit",
-                    )
-                remaining = max_bytes - out_total
-                piece = decomp.decompress(raw_chunk, remaining + 1)
-                out_total += len(piece)
-                if out_total > max_bytes or decomp.unconsumed_tail:
-                    raise PolicyDeniedError(
-                        rule="POLICY_RESPONSE_TOO_LARGE",
-                        tier=2,
-                        tool_name="http_fetch",
-                        reason=f"Decompressed response exceeded {max_bytes} byte limit (decompression bomb)",
-                    )
-                if piece:
-                    out_chunks.append(piece)
-
-            tail = decomp.flush(max_bytes - out_total + 1)
-            out_total += len(tail)
-            if out_total > max_bytes:
+        # Stream-cap raw compressed wire bytes first, then bound decompressed output chunk-by-chunk
+        async for raw_chunk in _iter_raw_wire_chunks(stream_resp):
+            raw_total += len(raw_chunk)
+            if raw_total > max_bytes:
                 raise PolicyDeniedError(
                     rule="POLICY_RESPONSE_TOO_LARGE",
                     tier=2,
                     tool_name="http_fetch",
-                    reason=f"Decompressed response exceeded {max_bytes} byte limit",
+                    reason=f"Compressed response exceeded {max_bytes} byte limit",
                 )
-            if tail:
-                out_chunks.append(tail)
-        except zlib.error as exc:
-            raise httpx.DecodingError(f"Invalid {encoding} stream: {exc}") from exc
-        return b"".join(out_chunks)
+            raw_chunks.append(raw_chunk)
+        return _decompress_bounded(raw_chunks, encoding, max_bytes)
 
-    # Unsupported/chained content encodings rejected rather than risking unbounded amplification
     raise PolicyDeniedError(
         rule="POLICY_UNSUPPORTED_ENCODING",
         tier=2,
@@ -449,7 +479,9 @@ class SafeHttpFetcher:
         self.allowed_ports = allowed_ports
         self.user_agent = user_agent
         self._owns_transport = transport is None
-        self._transport = transport or SSRFAsyncTransport()
+        self._transport: httpx.AsyncBaseTransport = (
+            SSRFAsyncTransport() if transport is None else _BorrowedTransport(transport)
+        )
         self._client = httpx.AsyncClient(
             transport=self._transport,
             follow_redirects=False,
@@ -464,8 +496,8 @@ class SafeHttpFetcher:
         await self.aclose()
 
     async def aclose(self) -> None:
-        if self._owns_transport:
-            await self._client.aclose()
+        # Always closes self._client cleanly without closing caller-borrowed transports!
+        await self._client.aclose()
 
     def _validate_url(self, raw_url: str | httpx.URL, *, prev_url: httpx.URL | None = None) -> httpx.URL:
         try:
@@ -519,6 +551,14 @@ class SafeHttpFetcher:
         self.policy.check_domain_allowed(host)
         return parsed
 
+    @staticmethod
+    def _merge_headers_ci(base: dict[str, str], extra: dict[str, str] | None) -> dict[str, str]:
+        merged: dict[str, tuple[str, str]] = {k.lower(): (k, v) for k, v in base.items()}
+        if extra:
+            for k, v in extra.items():
+                merged[k.lower()] = (k, v)
+        return {orig_k: val for orig_k, val in merged.values()}
+
     async def fetch_bytes(
         self,
         url: str,
@@ -526,25 +566,22 @@ class SafeHttpFetcher:
         headers: dict[str, str] | None = None,
         max_retries: int = 2,
     ) -> tuple[int, str, bytes, dict[str, str]]:
-        """Fetch URL enforcing allowlist on every redirect hop, decompression-safe cap, and jitter retry."""
-        req_headers = {
-            "User-Agent": self.user_agent,
-            "Accept-Encoding": "identity",
-        }
-        if headers:
-            req_headers.update(headers)
-
+        """Fetch URL enforcing allowlist per hop, releasing connections before retry backoff sleeps."""
+        req_headers = self._merge_headers_ci(
+            {"User-Agent": self.user_agent, "Accept-Encoding": "identity"},
+            headers,
+        )
         current_url = self._validate_url(url)
 
         for hop in range(self.max_redirects + 1):
             redirected = False
             for attempt in range(max_retries + 1):
+                should_retry_sleep = False
                 try:
                     async with self._client.stream("GET", current_url, headers=req_headers) as stream_resp:
                         status = stream_resp.status_code
                         resp_headers = {k.lower(): v for k, v in stream_resp.headers.items()}
 
-                        # Explicit hop-by-hop redirect validation
                         if status in {301, 302, 303, 307, 308} and "location" in resp_headers:
                             if hop >= self.max_redirects:
                                 raise PolicyDeniedError(
@@ -567,20 +604,23 @@ class SafeHttpFetcher:
                             redirected = True
                             break
 
-                        # Bounded retry on transient 429/5xx
                         if status in {429, 500, 502, 503, 504} and attempt < max_retries:
-                            await asyncio.sleep((0.25 * (2**attempt)) + random.uniform(0.0, 0.1))
-                            continue
-
-                        body = await _read_bounded_body(stream_resp, self.max_bytes)
-                        return status, str(current_url), body, resp_headers
+                            # Exit stream context FIRST to release pooled socket before sleeping (3.1!)
+                            should_retry_sleep = True
+                        else:
+                            body = await _read_bounded_body(stream_resp, self.max_bytes)
+                            return status, str(current_url), body, resp_headers
                 except PolicyDeniedError:
                     raise
                 except (httpx.TimeoutException, httpx.TransportError):
                     if attempt < max_retries:
-                        await asyncio.sleep((0.25 * (2**attempt)) + random.uniform(0.0, 0.1))
-                        continue
-                    raise
+                        should_retry_sleep = True
+                    else:
+                        raise
+
+                if should_retry_sleep:
+                    await asyncio.sleep((0.25 * (2**attempt)) + random.uniform(0.0, 0.1))
+                    continue
 
             if redirected:
                 continue

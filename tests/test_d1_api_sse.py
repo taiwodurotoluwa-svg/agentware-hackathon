@@ -19,7 +19,7 @@ UI_JSON_HEADERS = {
 
 def _make_app(tmp_path: Path, step_delay_sec: float = 0.05):
     cfg = Settings.from_root(tmp_path)
-    return create_app(cfg, step_delay_sec=step_delay_sec), cfg
+    return create_app(cfg, step_delay_sec=step_delay_sec, runner_mode="sim"), cfg
 
 
 async def _wait_for_run_status(client: httpx.AsyncClient, run_id: str, targets: set[str], timeout: float = 8.0) -> dict:
@@ -587,10 +587,10 @@ async def test_live_artifact_fresh_guard_kill_guards_and_upload_safety(tmp_path:
 
     cfg = Settings.from_root(tmp_path)
     cfg.extra_secret_values = ["UltraSecretRuntimeKey_998877"]
-    app = create_app(cfg, step_delay_sec=0.02)
+    app = create_app(cfg, step_delay_sec=0.02, runner_mode="sim")
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
-        # 1. Windows reserved upload name + collision disambiguation (M7)
+        # 1. Windows reserved upload name (incl. multi-dot CON.foo.txt, M3) + collision disambiguation (M7)
         res_con = await client.post(
             "/api/v1/inbox/upload",
             headers={"X-LitSentinel-Client": "ui"},
@@ -599,6 +599,23 @@ async def test_live_artifact_fresh_guard_kill_guards_and_upload_safety(tmp_path:
         assert res_con.status_code == 200
         name1 = res_con.json()["queued_filename"]
         assert name1.lower() == "file_con.txt"
+
+        res_multidot = await client.post(
+            "/api/v1/inbox/upload",
+            headers={"X-LitSentinel-Client": "ui"},
+            files={"file": ("CON.foo.txt", b"multidot memo", "text/plain")},
+        )
+        assert res_multidot.status_code == 200
+        assert res_multidot.json()["queued_filename"].lower().startswith("file_con.foo")
+
+        # 2F: Valid UTF-8 file with multi-byte char (— = 3 bytes) straddling byte 4095..4097 MUST pass!
+        utf8_boundary = (b"a" * 4095) + "—boundary ok".encode("utf-8")
+        res_utf8 = await client.post(
+            "/api/v1/inbox/upload",
+            headers={"X-LitSentinel-Client": "ui"},
+            files={"file": ("utf8_edge.txt", utf8_boundary, "text/plain")},
+        )
+        assert res_utf8.status_code == 200
 
         res_dup = await client.post(
             "/api/v1/inbox/upload",

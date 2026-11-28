@@ -22,12 +22,14 @@ from typing import Any
 from litsentinel.config import Settings
 from litsentinel.models import BudgetSnapshot, KillMode, KillSurface, KillTombstoneResponse
 from litsentinel.security.audit import AuditChain, AuditRegistry, verify_audit_log
+from litsentinel.security.scrubber import SecretScrubber
 from litsentinel.vault.db import (
     ControlStore,
     check_no_tmp_files,
     check_sqlite_integrity,
     compute_vault_manifest_sha256,
     prune_orphan_paper_markdowns,
+    prune_orphan_quarantine_files,
     restore_vault_db,
     utc_now_iso,
 )
@@ -65,11 +67,13 @@ class KillCoordinator:
         settings: Settings,
         control_store: ControlStore,
         audit_registry: AuditRegistry,
+        scrubber: SecretScrubber | None = None,
         regenerate_fn: Callable[[], None] | None = None,
     ) -> None:
         self.settings = settings
         self.control_store = control_store
         self.audit_registry = audit_registry
+        self.scrubber = scrubber or SecretScrubber()
         self.regenerate_fn = regenerate_fn
         self.commit_mutex = asyncio.Lock()
         self._kill_lock = asyncio.Lock()
@@ -79,16 +83,19 @@ class KillCoordinator:
         self._kill_reason: str = ""
         self._kill_mode: KillMode = "halt_keep_checkpoints"
         self._kill_surface: KillSurface = "file"
+        self._prev_signal_handlers: dict[int, Any] = {}
 
         self._active_run_id: str | None = None
         self._active_task: asyncio.Task[Any] | None = None
         self._active_audit: AuditChain | None = None
         self._active_budget: BudgetSnapshot = BudgetSnapshot()
+        self._active_llm_calls_used: int = 0
         self._active_item_label: str | None = None
         self._active_snapshot_path: Path | None = None
         self._worker_terminator: Callable[[], bool] | None = None
         self._on_terminal_cb: Callable[[str, dict[str, Any]], Any] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._sentinel_watcher_task: asyncio.Task[None] | None = None
 
     @property
     def is_latched(self) -> bool:
@@ -110,6 +117,55 @@ class KillCoordinator:
     def register_terminal_callback(self, fn: Callable[[str, dict[str, Any]], Any]) -> None:
         self._on_terminal_cb = fn
 
+    def _parse_kill_sentinel(self) -> tuple[KillSurface, KillMode, str]:
+        """Parse optional `surface:mode:reason:...` payload inside vault/.KILL_SWITCH."""
+        surface: KillSurface = "file"
+        mode: KillMode = "halt_keep_checkpoints"
+        reason = "kill_switch_sentinel_file"
+        try:
+            raw = self.settings.kill_switch_file.read_text(encoding="utf-8", errors="replace")[:256].strip()
+        except OSError:
+            return surface, mode, reason
+        if not raw:
+            return surface, mode, reason
+        first_line = raw.splitlines()[0].strip()
+        parts = first_line.split(":", 3)
+        if len(parts) >= 2 and parts[0] in {"ui", "cli", "signal", "file"}:
+            surface = parts[0]  # type: ignore[assignment]
+            if parts[1] == "halt_and_rollback_run":
+                mode = "halt_and_rollback_run"
+            elif parts[1] == "halt_keep_checkpoints":
+                mode = "halt_keep_checkpoints"
+            if len(parts) >= 3 and parts[2].strip():
+                reason = self.scrubber.scrub_text(parts[2].strip())[:160]
+            return surface, mode, reason
+        if "halt_and_rollback_run" in first_line:
+            mode = "halt_and_rollback_run"
+        return surface, mode, reason
+
+    async def _watch_sentinel_file(self, run_id: str) -> None:
+        """25ms background sentinel watcher so direct .KILL_SWITCH touches interrupt slow PDF/LLM calls (<500ms, Blocker #5)."""
+        try:
+            while (
+                self._active_run_id == run_id
+                and self._active_task is not None
+                and not self._active_task.done()
+            ):
+                if not self._kill_in_progress and not self._latched and self.settings.kill_switch_file.exists():
+                    surface, mode, reason = self._parse_kill_sentinel()
+                    self._latched = True
+                    self._kill_surface = surface
+                    self._kill_mode = mode
+                    self._kill_reason = reason
+                    self._terminate_worker_safe()
+                    task = self._active_task
+                    if task is not None and not task.done():
+                        task.cancel()
+                    return
+                await asyncio.sleep(0.025)
+        except asyncio.CancelledError:
+            return
+
     def attach_run(
         self,
         *,
@@ -118,33 +174,51 @@ class KillCoordinator:
         audit: AuditChain,
         snapshot_path: Path | None,
         budget: BudgetSnapshot,
+        llm_calls_used: int = 0,
     ) -> None:
+        if self._sentinel_watcher_task is not None and not self._sentinel_watcher_task.done():
+            self._sentinel_watcher_task.cancel()
         self._active_run_id = run_id
         self._active_task = task
         self._active_audit = audit
         self._active_snapshot_path = snapshot_path
         self._active_budget = budget
+        self._active_llm_calls_used = llm_calls_used
         self._active_item_label = None
         try:
-            self._loop = asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
+            self._loop = loop
+            self._sentinel_watcher_task = loop.create_task(self._watch_sentinel_file(run_id))
         except RuntimeError:
-            pass
+            self._sentinel_watcher_task = None
 
     def update_live_context(
         self,
         *,
         budget: BudgetSnapshot | None = None,
         current_item: str | None = None,
+        llm_calls_used: int | None = None,
     ) -> None:
         if budget is not None:
             self._active_budget = budget
+        if llm_calls_used is not None:
+            self._active_llm_calls_used = llm_calls_used
         self._active_item_label = current_item
 
     def detach_run(self, run_id: str) -> None:
         if self._active_run_id == run_id:
+            watcher = self._sentinel_watcher_task
+            self._sentinel_watcher_task = None
+            if watcher is not None and not watcher.done():
+                try:
+                    if watcher is not asyncio.current_task():
+                        watcher.cancel()
+                except RuntimeError:
+                    watcher.cancel()
             self._active_run_id = None
             self._active_task = None
             self._active_audit = None
+            self._active_llm_calls_used = 0
             self._active_item_label = None
             self._active_snapshot_path = None
 
@@ -157,42 +231,80 @@ class KillCoordinator:
                 surface=self._kill_surface,
             )
         if self.settings.kill_switch_file.exists():
+            surface, file_mode, reason = self._parse_kill_sentinel()
             self._latched = True
-            self._kill_surface = "file"
-            self._kill_reason = "kill_switch_sentinel_file"
+            self._kill_surface = surface
+            self._kill_reason = reason
+            self._kill_mode = file_mode
             raise KillSwitchTripped(
-                reason=self._kill_reason,
-                mode="halt_keep_checkpoints",
-                surface="file",
+                reason=reason,
+                mode=file_mode,
+                surface=surface,
             )
 
     def install_signal_handlers(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        """Install cross-platform SIGINT/SIGTERM handlers using event-loop-safe cancellation (NO SIGUSR1)."""
+        """Install cross-platform SIGINT/SIGTERM handlers chained to Uvicorn's existing handlers (H1)."""
         if loop is not None:
             self._loop = loop
 
-        def _handle(signum: int, _frame: Any) -> None:
-            self._latched = True
-            self._kill_surface = "signal"
-            self._kill_reason = f"os_signal_{signum}"
-            try:
-                self.settings.kill_switch_file.parent.mkdir(parents=True, exist_ok=True)
-                self.settings.kill_switch_file.write_text(
-                    f"signal:{signum}:{utc_now_iso()}\n", encoding="utf-8"
-                )
-            except OSError:
-                pass
-            if self._active_task is not None and not self._active_task.done():
-                if self._loop is not None and not self._loop.is_closed():
-                    self._loop.call_soon_threadsafe(self._active_task.cancel)
-
         for sig_name in ("SIGINT", "SIGTERM"):
             sig = getattr(signal, sig_name, None)
-            if sig is not None:
-                try:
-                    signal.signal(sig, _handle)
-                except (ValueError, OSError):
-                    pass
+            if sig is None or sig in self._prev_signal_handlers:
+                continue
+            try:
+                prev_handler = signal.getsignal(sig)
+            except (ValueError, OSError):
+                continue
+
+            def _make_handler(previous: Any, expected_sig: int) -> Any:
+                def _handle(signum: int, frame: Any) -> None:
+                    # ONLY latch .KILL_SWITCH and cancel when a patrol is actually RUNNING (H1!)
+                    active = self._active_task
+                    if active is not None and not active.done():
+                        self._latched = True
+                        self._kill_surface = "signal"
+                        self._kill_reason = f"os_signal_{signum}"
+                        try:
+                            self.settings.kill_switch_file.parent.mkdir(parents=True, exist_ok=True)
+                            self.settings.kill_switch_file.write_text(
+                                f"signal:{signum}:{utc_now_iso()}\n", encoding="utf-8"
+                            )
+                        except OSError:
+                            pass
+                        if self._loop is not None and not self._loop.is_closed():
+                            self._loop.call_soon_threadsafe(active.cancel)
+
+                    # Always chain cleanly to previous (e.g. Uvicorn) handler so Ctrl+C / SIGTERM exits!
+                    if callable(previous):
+                        previous(signum, frame)
+                    elif previous == signal.SIG_DFL and expected_sig == getattr(signal, "SIGINT", 2):
+                        signal.default_int_handler(signum, frame)
+
+                return _handle
+
+            try:
+                signal.signal(sig, _make_handler(prev_handler, sig))
+                self._prev_signal_handlers[sig] = prev_handler
+            except (ValueError, OSError):
+                pass
+
+    def restore_signal_handlers(self) -> None:
+        """Restore original OS signal handlers on server shutdown."""
+        for sig, prev in list(self._prev_signal_handlers.items()):
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+        self._prev_signal_handlers.clear()
+
+    async def wait_active_task_done(self, timeout: float = 1.0) -> None:
+        """Wait briefly during lifespan shutdown so an external signal kill finishes sealing cleanly."""
+        task = self._active_task
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
 
     def reset(self) -> bool:
         """Idempotent reset of the Kill Switch latch (.KILL_SWITCH sentinel + memory flag)."""
@@ -226,25 +338,27 @@ class KillCoordinator:
                     raise KillTargetConflictError(
                         f"Cannot kill '{run_id}' while different run '{active_id}' is active"
                     )
-                if run_row["status"] in {"COMPLETED", "FAILED", "KILLED"}:
+                if run_row["status"] != "RUNNING":
                     raise KillTargetConflictError(
-                        f"Run '{run_id}' is already terminal ({run_row['status']}) and cannot be killed/rolled back"
+                        f"Run '{run_id}' has status '{run_row['status']}' (not RUNNING) and cannot be killed/rolled back"
                     )
                 target_run_id: str | None = run_id
             else:
                 target_run_id = active_id
 
             t0 = time.perf_counter()
+            was_already_latched = self.is_latched
+            safe_reason = self.scrubber.scrub_text(reason)
             self._kill_in_progress = True
             self._latched = True
-            self._kill_reason = reason
+            self._kill_reason = safe_reason
             self._kill_mode = mode
             self._kill_surface = surface
 
             try:
                 self.settings.kill_switch_file.parent.mkdir(parents=True, exist_ok=True)
                 self.settings.kill_switch_file.write_text(
-                    f"{surface}:{mode}:{reason}:{utc_now_iso()}\n",
+                    f"{surface}:{mode}:{safe_reason}:{utc_now_iso()}\n",
                     encoding="utf-8",
                 )
 
@@ -261,10 +375,12 @@ class KillCoordinator:
                 return await self._finalize_locked(
                     target_run_id=target_run_id,
                     mode=mode,
-                    reason=reason,
+                    reason=safe_reason,
                     surface=surface,
                     t0=t0,
                     subprocess_terminated=subprocess_terminated,
+                    revert_latch_on_conflict=not was_already_latched,
+                    explicit_run_id=(run_id is not None),
                 )
             finally:
                 self._kill_in_progress = False
@@ -280,7 +396,7 @@ class KillCoordinator:
         """Seal Tombstone, audit entry, queue reset, and SSE terminal when killed via file/signal (C2)."""
         async with self._kill_lock:
             run_row = self.control_store.get_run(run_id)
-            if run_row and run_row["status"] in {"KILLED", "COMPLETED", "FAILED"}:
+            if run_row and run_row["status"] in {"KILLED", "COMPLETED", "FAILED", "HALTED_BUDGET"}:
                 return None
             t0 = time.perf_counter()
             self._kill_in_progress = True
@@ -297,6 +413,7 @@ class KillCoordinator:
                     surface=surface,
                     t0=t0,
                     subprocess_terminated=subprocess_terminated,
+                    explicit_run_id=True,
                 )
             finally:
                 self._kill_in_progress = False
@@ -318,19 +435,42 @@ class KillCoordinator:
         surface: KillSurface,
         t0: float,
         subprocess_terminated: bool,
+        revert_latch_on_conflict: bool = False,
+        explicit_run_id: bool = True,
     ) -> KillTombstoneResponse:
-        rolled_back_item = self._active_item_label
+        safe_reason = self.scrubber.scrub_text(reason)
+        rolled_back_item = (
+            self.scrubber.scrub_text(self._active_item_label) if self._active_item_label else None
+        )
         pre_manifest: str | None = None
         post_manifest: str | None = None
         bit_for_bit: bool | None = None
         pruned_orphans: list[str] = []
+        pruned_quarantine: list[str] = []
         target_budget = self._active_budget
+        target_llm_calls_used = self._active_llm_calls_used
         if target_run_id and target_run_id != self._active_run_id:
             existing_row = self.control_store.get_run(target_run_id)
-            if existing_row and isinstance(existing_row.get("budget_snapshot"), dict) and existing_row["budget_snapshot"]:
-                target_budget = BudgetSnapshot(**existing_row["budget_snapshot"])
+            if existing_row:
+                target_llm_calls_used = int(existing_row.get("llm_calls_used", 0))
+                if isinstance(existing_row.get("budget_snapshot"), dict) and existing_row["budget_snapshot"]:
+                    target_budget = BudgetSnapshot(**existing_row["budget_snapshot"])
 
         async with self.commit_mutex:
+            if target_run_id:
+                run_row = self.control_store.get_run(target_run_id)
+                # Re-check terminal status INSIDE commit_mutex to eliminate RUN_COMPLETED TOCTOU (H2 & Major #3!)
+                if run_row and run_row["status"] in {"COMPLETED", "FAILED", "HALTED_BUDGET"}:
+                    if explicit_run_id:
+                        if revert_latch_on_conflict:
+                            self.reset()
+                        raise KillTargetConflictError(
+                            f"Run '{target_run_id}' already finished ({run_row['status']}) before kill could execute"
+                        )
+                    # Global Emergency Stop (run_id=None): keep Kill Switch LATCHED and return global tombstone!
+                    target_run_id = None
+                    rolled_back_item = None
+
             if target_run_id:
                 run_row = self.control_store.get_run(target_run_id)
                 if run_row:
@@ -347,6 +487,9 @@ class KillCoordinator:
                     pruned_orphans = prune_orphan_paper_markdowns(
                         self.settings.vault_root, self.settings.vault_db_path
                     )
+                    pruned_quarantine = prune_orphan_quarantine_files(
+                        self.settings.quarantine_root, self.settings.vault_db_path
+                    )
                     self.control_store.reset_all_queue_to_pending(target_run_id)
                     self.control_store.supersede_pending_approvals(target_run_id)
                     # Reset item counters so resuming a rolled-back run does not double-count (M4)
@@ -359,7 +502,7 @@ class KillCoordinator:
                 tmp_file.unlink(missing_ok=True)
 
             post_manifest = compute_vault_manifest_sha256(self.settings.vault_root)
-            if mode == "halt_and_rollback_run" and pre_manifest is not None:
+            if target_run_id and mode == "halt_and_rollback_run" and pre_manifest is not None:
                 bit_for_bit = post_manifest == pre_manifest
 
             sqlite_ok = (
@@ -387,18 +530,19 @@ class KillCoordinator:
                     tool_name="kill_switch",
                     summary=(
                         f"Emergency Kill Switch executed ({mode}) in {latency_ms}ms "
-                        f"via {surface}: {reason}"
+                        f"via {surface}: {safe_reason}"
                     ),
                     details={
                         "kill_mode": mode,
                         "kill_surface": surface,
-                        "reason": reason,
+                        "reason": safe_reason,
                         "kill_latency_ms": latency_ms,
                         "rolled_back_item": rolled_back_item,
                         "subprocess_terminated": subprocess_terminated,
                         "sqlite_integrity_ok": sqlite_ok,
                         "vault_files_clean": vault_files_clean,
                         "pruned_orphan_markdowns": pruned_orphans,
+                        "pruned_orphan_quarantine": pruned_quarantine,
                         "vault_pre_manifest_sha256": pre_manifest,
                         "vault_post_manifest_sha256": post_manifest,
                         "bit_for_bit_restored": bit_for_bit,
@@ -417,7 +561,11 @@ class KillCoordinator:
                 ended_at=utc_now_iso(),
                 items_processed=target_budget.items_done,
                 items_quarantined=target_budget.items_quarantined,
-                kill_reason=reason,
+                steps_used=target_budget.steps_used,
+                llm_calls_used=target_llm_calls_used,
+                tokens_used=target_budget.tokens_used,
+                cost_usd=target_budget.cost_usd,
+                kill_reason=safe_reason,
                 kill_surface=surface,
                 kill_mode=mode,
                 kill_latency_ms=latency_ms,

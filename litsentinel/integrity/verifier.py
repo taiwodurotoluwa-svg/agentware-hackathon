@@ -7,51 +7,271 @@ import re
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 from litsentinel.vault.db import db_session
 
 _WORD_RE = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?%?")
+# Preserve comparison operators (<=, >=, !=, <, >, ≤, ≥, ≠, =) and signed numbers (-5.2%, +5.2%) as first-class tokens!
+_QUOTE_TOKEN_RE = re.compile(
+    r"(?:<=|>=|!=|[<>≤≥≠=])|(?<![a-z0-9])[+-]\d+(?:\.\d+)?%?|[a-z0-9]+(?:['’][a-z]+|\.[0-9]+)?%?"
+)
 _PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
-_CONTRADICTION_CUES = (
-    "contradict",
-    "dropped sharply",
-    "failed to replicate",
-    "fails to replicate",
-    "refute",
-    "inconsistent with",
-    "disagree",
-    "significantly lower",
-    "no significant effect",
+_DECIMAL_METRIC_RE = re.compile(r"(?<![0-9.])(0\.\d{2,4}|1\.0{1,4})(?![0-9.%])")
+_FROM_TO_PCT_RE = re.compile(r"\bfrom\s+(\d+(?:\.\d+)?)\s*%\s+to\s+(\d+(?:\.\d+)?)\s*%")
+_FROM_TO_DEC_RE = re.compile(r"\bfrom\s+(0\.\d{2,4}|1\.0{1,4})\s+to\s+(0\.\d{2,4}|1\.0{1,4})\b")
+
+_OPERATOR_NORM_MAP: dict[str, str] = {
+    "<=": "≤",
+    ">=": "≥",
+    "!=": "≠",
+    "<": "<",
+    ">": ">",
+    "≤": "≤",
+    "≥": "≥",
+    "≠": "≠",
+    "=": "=",
+}
+
+_POLARITY_TOKENS = frozenset(
+    {
+        "not", "no", "non", "never", "none", "neither", "nor", "nothing", "nowhere",
+        "without", "cannot", "cant", "can't", "dont", "don't", "doesnt", "doesn't",
+        "didnt", "didn't", "wont", "won't", "isnt", "isn't", "arent", "aren't",
+        "wasnt", "wasn't", "werent", "weren't", "failed", "fails", "fail", "failing",
+        "unable", "lack", "lacks", "lacking", "absent", "absence", "denied", "refuted",
+        "contradicts", "contradicted", "inconsistent", "unconfirmed", "unreproducible",
+        "irreproducible", "reproducible", "insignificant", "significant", "ineffective",
+        "effective", "uncorrelated", "correlated", "decreased", "decrease", "decreases",
+        "increased", "increase", "increases", "negative", "positive", "lower", "higher",
+        "less", "more", "worse", "better", "inferior", "superior", "unsafe", "safe",
+        "invalid", "valid", "false", "true", "zero", "incorrect", "correct",
+        "unlikely", "likely", "reduced", "improved", "impaired",
+    }
 )
-_CONFIRM_CUES = (
-    "confirm",
-    "replicate",
-    "consistent with",
-    "corroborate",
-    "matches prior",
-    "reproduce",
+_NEGATION_PREFIXES = ("non", "un", "in", "im", "ir", "dis", "de")
+
+_CONTRADICTION_PATTERNS = tuple(
+    re.compile(pat, re.IGNORECASE)
+    for pat in (
+        r"\bcontradict(?:s|ed|ing|ion)?\b",
+        r"\bdropped\s+(?:sharply|from)\b",
+        r"\bfell\s+(?:sharply|from)\b",
+        r"\bdeclined\s+(?:sharply|from)\b",
+        r"\bfail(?:s|ed|ing)?\s+to\s+(?:replicate|reproduce|confirm)\b",
+        r"\bunable\s+to\s+(?:replicate|reproduce|confirm)\b",
+        r"\bnot\s+(?:consistent|replicated|reproduced|confirmed)\b",
+        r"\brefut(?:e|es|ed|ing)\b",
+        r"\binconsistent\s+with\b",
+        r"\bdisconfirm(?:s|ed|ing)?\b",
+        r"\bunconfirmed\b",
+        r"\bunreproducible\b",
+        r"\birreproducible\b",
+        r"\bdisagree(?:s|d)?\b",
+        r"\bsignificantly\s+lower\b",
+        r"\bno\s+significant\s+effect\b",
+    )
 )
-_SUPERSEDE_CUES = (
-    "supersede",
-    "outperform",
-    "new state-of-the-art",
-    "improves upon",
+
+_CONFIRM_PATTERNS = tuple(
+    re.compile(pat, re.IGNORECASE)
+    for pat in (
+        r"\bconfirm(?:s|ed|ing)?\b",
+        r"\breplicat(?:e|es|ed|ing)\b",
+        r"\bconsistent\s+with\b",
+        r"\bcorroborat(?:e|es|ed|ing)\b",
+        r"\bmatches\s+prior\b",
+        r"\breproduc(?:e|es|ed|ing)\b",
+    )
 )
+
+_SUPERSEDE_PATTERNS = tuple(
+    re.compile(pat, re.IGNORECASE)
+    for pat in (
+        r"\bsupersed(?:e|es|ed|ing)\b",
+        r"\boutperform(?:s|ed|ing)?\b",
+        r"\bnew\s+state[- ]of[- ]the[- ]art\b",
+        r"\bimproves\s+upon\b",
+        r"\bsurpass(?:es|ed|ing)?\b",
+    )
+)
+
+_METRIC_ALIASES: dict[str, str] = {
+    "sensitivity": "sensitivity",
+    "sens": "sensitivity",
+    "recall": "recall",
+    "specificity": "specificity",
+    "spec": "specificity",
+    "accuracy": "accuracy",
+    "acc": "accuracy",
+    "precision": "precision",
+    "ppv": "precision",
+    "f1": "f1",
+    "auc": "auc",
+    "auroc": "auroc",
+    "auprc": "auprc",
+    "error": "error",
+    "loss": "loss",
+    "fpr": "fpr",
+    "fnr": "fnr",
+    "bleu": "bleu",
+    "rouge": "rouge",
+}
+_LOWER_IS_BETTER_METRICS = frozenset({"error", "loss", "fpr", "fnr"})
+_METRIC_NAMES = frozenset(_METRIC_ALIASES.values())
+_BASELINE_CUES = frozenset({"prior", "previous", "baseline", "existing", "reported", "original", "from", "old"})
+
+_BM25_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "into", "onto", "over",
+        "under", "across", "our", "their", "your", "its", "was", "were", "are", "is",
+        "be", "been", "being", "has", "have", "had", "do", "does", "did", "can",
+        "could", "will", "would", "shall", "should", "may", "might", "must", "of",
+        "in", "on", "at", "to", "by", "as", "an", "or", "if", "so", "but", "not",
+        "no", "nor", "than", "then", "when", "while", "where", "which", "who",
+        "whom", "whose", "what", "how", "all", "any", "both", "each", "few", "more",
+        "most", "other", "some", "such", "only", "own", "same", "too", "very",
+        "also", "just", "about", "after", "before", "between", "through", "during",
+        "above", "below", "up", "down", "out", "off", "again", "further", "here",
+        "there", "these", "those", "we", "they", "he", "she", "it", "us", "them",
+    }
+)
+
+_DOMAIN_GENERIC_STOPWORDS = frozenset(
+    {
+        "model", "models", "achieved", "achieve", "achieves", "achieving", "study",
+        "studies", "results", "result", "clinical", "method", "methods", "paper",
+        "papers", "approach", "system", "systems", "proposed", "evaluation",
+        "evaluated", "data", "dataset", "datasets", "using", "based", "showed",
+        "shows", "found", "prior", "existing", "benchmark", "benchmarks",
+        "performance", "remained", "reported", "report", "reports", "reaching",
+    }
+)
+
+_CLAIM_STOPWORDS = _BM25_STOPWORDS | _DOMAIN_GENERIC_STOPWORDS
 
 
 def normalize_quote_text(text: str) -> str:
-    """Normalize PDF line-wrap hyphens, smart quotes, dashes, and whitespace for deterministic quote checks."""
+    """Normalize soft/Unicode hyphens, minus signs, line-wrap hyphens, smart quotes, and whitespace."""
     if not text:
         return ""
     norm = unicodedata.normalize("NFKC", text)
+    # Strip invisible soft hyphens; normalize Unicode hyphens/dashes/minus signs before line-wrap rejoin
+    norm = norm.replace("\u00ad", "")
+    for ch in ("\u2010", "\u2011", "\u2013", "\u2014", "\u2212"):
+        norm = norm.replace(ch, "-")
     # Rejoin hyphenated line breaks ("auto-\nnomous" -> "autonomous")
     norm = re.sub(r"-\s*\r?\n\s*", "", norm)
     norm = norm.replace("\u201c", '"').replace("\u201d", '"').replace("\u2018", "'").replace("\u2019", "'")
-    norm = norm.replace("\u2013", "-").replace("\u2014", "-")
     norm = re.sub(r"\s+", " ", norm).strip().lower()
     return norm
+
+
+def _extract_numeric_tokens(tokens: list[str]) -> list[str]:
+    return [t for t in tokens if any(ch.isdigit() for ch in t)]
+
+
+def _extract_operator_tokens(tokens: list[str]) -> list[str]:
+    return [_OPERATOR_NORM_MAP[t] for t in tokens if t in _OPERATOR_NORM_MAP]
+
+
+def _extract_polarity_tokens(tokens: list[str]) -> list[str]:
+    return [t for t in tokens if t in _POLARITY_TOKENS]
+
+
+def _levenshtein_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (0 if ca == cb else 1)))
+        prev = curr
+    return prev[-1]
+
+
+def _is_morphological_negation_pair(a: str, b: str) -> bool:
+    for pfx in _NEGATION_PREFIXES:
+        if (a == pfx + b) or (b == pfx + a):
+            return True
+    return False
+
+
+def _window_passes_integrity_guards(q_tokens: list[str], window: list[str]) -> tuple[bool, float]:
+    """Strict order-preserving fuzzy check allowing PDF spacing/ligature splits & 1-char middle OCR typos,
+    while rejecting fabricated numbers, sign flips, inequality flips, dropped negations, antonyms & entity swaps."""
+    if _extract_numeric_tokens(q_tokens) != _extract_numeric_tokens(window):
+        return False, 0.0
+    if _extract_operator_tokens(q_tokens) != _extract_operator_tokens(window):
+        return False, 0.0
+    if _extract_polarity_tokens(q_tokens) != _extract_polarity_tokens(window):
+        return False, 0.0
+
+    # Exact character concatenation after numeric/operator/polarity checks catches multi-word PDF splits ("hos pital co horts")
+    if "".join(q_tokens) == "".join(window):
+        return True, 0.99
+
+    matcher = SequenceMatcher(None, q_tokens, window, autojunk=False)
+    ratio = matcher.ratio()
+    if ratio < 0.80:
+        return False, ratio
+
+    deleted_tokens: list[str] = []
+    inserted_tokens: list[str] = []
+    substantive_edits = 0
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        q_chunk = q_tokens[i1:i2]
+        w_chunk = window[j1:j2]
+        deleted_tokens.extend(q_chunk)
+        inserted_tokens.extend(w_chunk)
+
+        if tag == "replace":
+            q_joined = "".join(q_chunk)
+            w_joined = "".join(w_chunk)
+            # 1. Pure PDF word-split/merge ("autono mous" <-> "autonomous", "fi ndings" <-> "findings")
+            if q_joined == w_joined:
+                continue
+            # 2. Tight single-char OCR typo only (blocks antonyms, prefix edits, and suffix-variant entities like ResNetA vs ResNetB!)
+            if len(q_chunk) != 1 or len(w_chunk) != 1:
+                return False, 0.0
+            q_word, w_word = q_chunk[0], w_chunk[0]
+            if len(q_word) < 5 or len(w_word) < 5:
+                return False, 0.0
+            if _is_morphological_negation_pair(q_word, w_word):
+                return False, 0.0
+            # Reject entities differing solely on trailing identifier char ("resneta" vs "resnetb")
+            if q_word[:-1] == w_word[:-1]:
+                return False, 0.0
+            if _levenshtein_distance(q_word, w_word) > 1:
+                return False, 0.0
+            substantive_edits += 1
+        else:
+            changed = q_chunk if tag == "delete" else w_chunk
+            if any(len(tok) == 1 or tok in _POLARITY_TOKENS or tok in _OPERATOR_NORM_MAP for tok in changed):
+                return False, 0.0
+            substantive_edits += len(changed)
+
+    # Reject token transpositions (e.g. "Model A ... Model B" swapped to "Model B ... Model A")
+    if set(deleted_tokens) & set(inserted_tokens):
+        return False, 0.0
+
+    max_edits = max(1, len(q_tokens) // 10)
+    if substantive_edits > max_edits:
+        return False, 0.0
+
+    if substantive_edits == 0 and "".join(q_tokens) == "".join(window):
+        return True, 0.99
+    return True, ratio
 
 
 @dataclass(frozen=True)
@@ -87,9 +307,11 @@ class QuoteVerifier:
 
         # 1. Exact normalized substring check per page first (gives accurate matched_page!)
         page_list = pages or ([{"page_number": 1, "text": full_text}] if full_text else [])
-        for page in page_list:
-            pno = int(page.get("page_number", 1))
-            norm_page = normalize_quote_text(str(page.get("text", "")))
+        norm_pages: list[tuple[int, str]] = [
+            (int(page.get("page_number", 1)), normalize_quote_text(str(page.get("text", ""))))
+            for page in page_list
+        ]
+        for pno, norm_page in norm_pages:
             if norm_quote in norm_page:
                 return QuoteVerificationResult(
                     verified=True,
@@ -98,37 +320,115 @@ class QuoteVerifier:
                     reason="exact_normalized_match",
                 )
 
-        # 2. Cross-page exact substring match (in case quote spans a page break)
-        combined = normalize_quote_text(full_text or "\n".join(str(p.get("text", "")) for p in page_list))
-        if norm_quote in combined:
-            return QuoteVerificationResult(
-                verified=True,
-                matched_page=int(page_list[0].get("page_number", 1)) if page_list else 1,
-                similarity=1.0,
-                reason="cross_page_normalized_match",
-            )
+        # 2. Cross-page exact substring match — check consecutive page pairs to attribute true starting page!
+        for idx in range(len(norm_pages) - 1):
+            pno_start, text_a = norm_pages[idx]
+            _pno_next, text_b = norm_pages[idx + 1]
+            pair_raw = f"{page_list[idx].get('text', '')}\n{page_list[idx + 1].get('text', '')}"
+            if norm_quote in normalize_quote_text(pair_raw) or norm_quote in f"{text_a} {text_b}":
+                return QuoteVerificationResult(
+                    verified=True,
+                    matched_page=pno_start,
+                    similarity=1.0,
+                    reason="cross_page_normalized_match",
+                )
 
-        # 3. Sliding token-window containment fallback (handles minor PDF spacing/ligature quirks)
-        q_tokens = _WORD_RE.findall(norm_quote)
+        if norm_pages:
+            offsets: list[tuple[int, int, int]] = []
+            pieces: list[str] = []
+            cursor = 0
+            for pno, txt in norm_pages:
+                if pieces:
+                    pieces.append(" ")
+                    cursor += 1
+                start_off = cursor
+                pieces.append(txt)
+                cursor += len(txt)
+                offsets.append((start_off, cursor, pno))
+            joined_pages = "".join(pieces)
+            pos = joined_pages.find(norm_quote)
+            if pos >= 0:
+                matched_pno = norm_pages[0][0]
+                for start_off, end_off, pno in offsets:
+                    if start_off <= pos < end_off:
+                        matched_pno = pno
+                        break
+                return QuoteVerificationResult(
+                    verified=True,
+                    matched_page=matched_pno,
+                    similarity=1.0,
+                    reason="cross_page_normalized_match",
+                )
+
+        if full_text:
+            combined = normalize_quote_text(full_text)
+            if norm_quote in combined:
+                return QuoteVerificationResult(
+                    verified=True,
+                    matched_page=norm_pages[0][0] if norm_pages else 1,
+                    similarity=1.0,
+                    reason="cross_page_normalized_match",
+                )
+
+        # 3. Order-preserving anchor-indexed sliding-window fallback (shift -2..+2, capped at 256 candidates)
+        q_tokens = _QUOTE_TOKEN_RE.findall(norm_quote)
         if len(q_tokens) >= 4:
-            q_set = Counter(q_tokens)
             best_sim = 0.0
             best_page: int | None = None
-            win_len = len(q_tokens)
-            for page in page_list:
-                pno = int(page.get("page_number", 1))
-                p_tokens = _WORD_RE.findall(normalize_quote_text(str(page.get("text", ""))))
-                if len(p_tokens) < win_len:
+            q_len = len(q_tokens)
+            win_lengths = sorted({max(1, q_len - 1), q_len, q_len + 1, q_len + 2})
+
+            for pno, norm_page in norm_pages:
+                p_tokens = _QUOTE_TOKEN_RE.findall(norm_page)
+                if len(p_tokens) < max(4, q_len - 1):
                     continue
-                for start in range(0, len(p_tokens) - win_len + 1):
-                    window = Counter(p_tokens[start : start + win_len])
-                    overlap = sum((q_set & window).values())
-                    sim = overlap / len(q_tokens)
-                    if sim > best_sim:
-                        best_sim = sim
-                        best_page = pno
-                        if best_sim >= 0.99:
+
+                pos_index: dict[str, list[int]] = {}
+                for pos, tok in enumerate(p_tokens):
+                    pos_index.setdefault(tok, []).append(pos)
+
+                anchors = [
+                    (len(pos_index[tok]), q_idx, tok)
+                    for q_idx, tok in enumerate(q_tokens)
+                    if tok in pos_index
+                ]
+                if not anchors:
+                    continue
+                anchors.sort(key=lambda item: item[0])
+
+                candidate_starts: set[int] = set()
+                for _freq, q_idx, tok in anchors[:3]:
+                    for p_pos in pos_index[tok]:
+                        base = p_pos - q_idx
+                        for shift in (-2, -1, 0, 1, 2):
+                            st = base + shift
+                            if 0 <= st < len(p_tokens):
+                                candidate_starts.add(st)
+                                if len(candidate_starts) >= 256:
+                                    break
+                        if len(candidate_starts) >= 256:
                             break
+                    if len(candidate_starts) >= 256:
+                        break
+
+                found_exact = False
+                for start in sorted(candidate_starts):
+                    for wlen in win_lengths:
+                        end = start + wlen
+                        if end > len(p_tokens):
+                            continue
+                        ok, sim = _window_passes_integrity_guards(q_tokens, p_tokens[start:end])
+                        if ok and sim > best_sim:
+                            best_sim = sim
+                            best_page = pno
+                            if best_sim >= 0.99:
+                                found_exact = True
+                                break
+                    if found_exact:
+                        break
+                if found_exact:
+                    break
+
             if best_sim >= self.fuzzy_threshold:
                 return QuoteVerificationResult(
                     verified=True,
@@ -160,7 +460,7 @@ class QuoteVerifier:
             if res.verified:
                 enriched = dict(claim)
                 enriched["verified"] = True
-                if res.matched_page is not None and not enriched.get("page_number"):
+                if res.matched_page is not None:
                     enriched["page_number"] = res.matched_page
                 verified.append(enriched)
             else:
@@ -174,8 +474,11 @@ class QuoteVerifier:
         return verified, rejected
 
 
-def _tokenize_words(text: str) -> list[str]:
-    return [t for t in _WORD_RE.findall(text.lower()) if len(t) >= 2]
+def _tokenize_words(text: str, *, filter_stopwords: bool = True) -> list[str]:
+    tokens = [t for t in _WORD_RE.findall(text.lower()) if len(t) >= 2]
+    if filter_stopwords:
+        return [t for t in tokens if t not in _BM25_STOPWORDS]
+    return tokens
 
 
 def _char_trigrams(text: str) -> Counter[str]:
@@ -185,7 +488,13 @@ def _char_trigrams(text: str) -> Counter[str]:
     return Counter(cleaned[i : i + 3] for i in range(len(cleaned) - 2))
 
 
-def _cosine_counter(a: Counter[str], b: Counter[str], idf: dict[str, float] | None = None) -> float:
+def _cosine_counter(
+    a: Counter[str],
+    b: Counter[str],
+    idf: dict[str, float] | None = None,
+    *,
+    default_idf: float = 1.0,
+) -> float:
     if not a or not b:
         return 0.0
     common = set(a.keys()) & set(b.keys())
@@ -196,9 +505,9 @@ def _cosine_counter(a: Counter[str], b: Counter[str], idf: dict[str, float] | No
         na = math.sqrt(sum(v * v for v in a.values()))
         nb = math.sqrt(sum(v * v for v in b.values()))
     else:
-        dot = sum((a[k] * idf.get(k, 1.0)) * (b[k] * idf.get(k, 1.0)) for k in common)
-        na = math.sqrt(sum((v * idf.get(k, 1.0)) ** 2 for k, v in a.items()))
-        nb = math.sqrt(sum((v * idf.get(k, 1.0)) ** 2 for k, v in b.items()))
+        dot = sum((a[k] * idf.get(k, default_idf)) * (b[k] * idf.get(k, default_idf)) for k in common)
+        na = math.sqrt(sum((v * idf.get(k, default_idf)) ** 2 for k, v in a.items()))
+        nb = math.sqrt(sum((v * idf.get(k, default_idf)) ** 2 for k, v in b.items()))
     if na == 0.0 or nb == 0.0:
         return 0.0
     return dot / (na * nb)
@@ -207,9 +516,10 @@ def _cosine_counter(a: Counter[str], b: Counter[str], idf: dict[str, float] | No
 class BM25ClaimRetriever:
     """Zero-download hybrid Okapi BM25 + word/char-3gram TF-IDF cosine vault claim retriever (<10ms)."""
 
-    def __init__(self, *, k1: float = 1.5, b: float = 0.75) -> None:
+    def __init__(self, *, k1: float = 1.5, b: float = 0.75, bm25_saturation: float = 2.5) -> None:
         self.k1 = k1
         self.b = b
+        self.bm25_saturation = bm25_saturation
 
     def rank(
         self,
@@ -218,17 +528,25 @@ class BM25ClaimRetriever:
         *,
         text_key: str = "claim_text",
         top_k: int = 5,
-        min_score: float = 0.08,
+        min_score: float = 0.12,
     ) -> list[dict[str, Any]]:
         if not docs or not query.strip():
             return []
 
-        q_words = _tokenize_words(query)
+        q_words = _tokenize_words(query, filter_stopwords=True)
+        if not q_words:
+            return []
         q_word_counts = Counter(q_words)
-        q_trigrams = _char_trigrams(query)
+        q_trigrams = _char_trigrams(" ".join(q_words))
 
-        doc_tokens = [_tokenize_words(str(d.get(text_key, "")) + " " + str(d.get("verbatim_quote", ""))) for d in docs]
-        doc_trigrams = [_char_trigrams(str(d.get(text_key, ""))) for d in docs]
+        doc_tokens = [
+            _tokenize_words(str(d.get(text_key, "")) + " " + str(d.get("verbatim_quote", "")), filter_stopwords=True)
+            for d in docs
+        ]
+        doc_trigrams = [
+            _char_trigrams(" ".join(_tokenize_words(str(d.get(text_key, "")), filter_stopwords=True)))
+            for d in docs
+        ]
         n_docs = len(docs)
         avgdl = sum(len(toks) for toks in doc_tokens) / max(1, n_docs)
 
@@ -237,29 +555,37 @@ class BM25ClaimRetriever:
             for term in set(toks):
                 df[term] += 1
 
-        idf = {term: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5)) for term, freq in df.items()}
+        # Floor IDF at 1.0 and use consistent OOV IDF so N=1 small vaults never penalize matched terms! (Audit P1 #7)
+        idf = {
+            term: max(1.0, math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5)))
+            for term, freq in df.items()
+        }
+        oov_idf = max(1.0, math.log(1.0 + (n_docs + 0.5) / 0.5))
 
         scored: list[tuple[float, dict[str, Any]]] = []
-        raw_bm25: list[float] = []
-        for idx, toks in enumerate(doc_tokens):
+        q_unique = set(q_word_counts.keys())
+        min_shared = 1 if len(q_unique) <= 2 else 2
+
+        for idx, doc in enumerate(docs):
+            toks = doc_tokens[idx]
             tf = Counter(toks)
             dl = len(toks)
+            shared_terms = q_unique & set(tf.keys())
+            if not shared_terms:
+                continue
+
             bm25 = 0.0
-            for q_term in q_word_counts:
-                if q_term not in tf:
-                    continue
-                term_idf = idf.get(q_term, 0.5)
+            for q_term in shared_terms:
+                term_idf = idf.get(q_term, oov_idf)
                 denom = tf[q_term] + self.k1 * (1.0 - self.b + self.b * (dl / max(1.0, avgdl)))
                 bm25 += term_idf * ((tf[q_term] * (self.k1 + 1.0)) / max(1e-9, denom))
-            raw_bm25.append(bm25)
 
-        max_bm25 = max(raw_bm25) if raw_bm25 else 1.0
-        for idx, doc in enumerate(docs):
-            bm25_norm = (raw_bm25[idx] / max_bm25) if max_bm25 > 0 else 0.0
-            word_cos = _cosine_counter(q_word_counts, Counter(doc_tokens[idx]), idf=idf)
+            bm25_norm = bm25 / (bm25 + self.bm25_saturation) if bm25 > 0.0 else 0.0
+            word_cos = _cosine_counter(q_word_counts, tf, idf=idf, default_idf=oov_idf)
             tri_cos = _cosine_counter(q_trigrams, doc_trigrams[idx])
             hybrid = round(0.45 * bm25_norm + 0.35 * word_cos + 0.20 * tri_cos, 4)
-            if hybrid >= min_score and (raw_bm25[idx] > 0.0 or word_cos >= 0.15):
+
+            if hybrid >= min_score and (len(shared_terms) >= min_shared or word_cos >= 0.22):
                 item = dict(doc)
                 item["retrieval_score"] = hybrid
                 scored.append((hybrid, item))
@@ -304,9 +630,73 @@ class BM25ClaimRetriever:
         return self.rank(query_text, docs, top_k=top_k)
 
 
-_CLAIM_STOPWORDS = frozenset(
-    {"the", "and", "for", "with", "that", "this", "from", "under", "across", "our", "their", "was", "were", "are", "has", "have", "had", "into", "onto", "over", "than", "when", "while", "only"}
-)
+def _find_nearest_metric(clause: str, start: int, end: int) -> str | None:
+    after_tokens = re.findall(r"[a-z0-9]+", clause[end:])[:3]
+    before_tokens = re.findall(r"[a-z0-9]+", clause[:start])[-5:]
+    for tok in after_tokens:
+        if tok in _METRIC_ALIASES:
+            return _METRIC_ALIASES[tok]
+    for tok in reversed(before_tokens):
+        if tok in _METRIC_ALIASES:
+            return _METRIC_ALIASES[tok]
+    return None
+
+
+def _extract_metric_percentages(text: str) -> tuple[dict[str, float], list[float]]:
+    """Pair percentages and [0,1] decimal metrics with their nearest metric keyword per clause.
+
+    Explicitly handles baseline-first phrasing ('dropped from X% to Y%', 'outperforms prior (X%), reaching Y%')
+    so the NEW result Y% is bound rather than the quoted baseline X%! (Audit P0 #2)
+    """
+    named_new: dict[str, float] = {}
+    named_baseline: dict[str, float] = {}
+    all_vals: list[float] = []
+
+    clauses = re.split(r"[,;()]|\b(?:and|while|whereas|versus|vs\.?)\b", text.lower())
+    for clause in clauses:
+        # 1. Explicit "from X% to Y%" or "from 0.X to 0.Y" transitions -> ALWAYS bind destination Y!
+        consumed_spans: list[tuple[int, int]] = []
+        for pat, scale in ((_FROM_TO_PCT_RE, 1.0), (_FROM_TO_DEC_RE, 100.0)):
+            for m in pat.finditer(clause):
+                dest_val = round(float(m.group(2)) * scale, 2)
+                all_vals.append(dest_val)
+                consumed_spans.append((m.start(), m.end()))
+                metric = _find_nearest_metric(clause, m.start(), m.end())
+                if metric is not None:
+                    named_new[metric] = dest_val
+
+        def _in_consumed(pos: int) -> bool:
+            return any(a <= pos < b for a, b in consumed_spans)
+
+        # 2. Individual percentages & [0,1] decimal metrics (prefer non-baseline & LAST occurrence!)
+        matches: list[tuple[int, int, float, bool]] = []
+        for m in _PCT_RE.finditer(clause):
+            if not _in_consumed(m.start()):
+                matches.append((m.start(), m.end(), float(m.group(1)), False))
+        for m in _DECIMAL_METRIC_RE.finditer(clause):
+            if not _in_consumed(m.start()):
+                matches.append((m.start(), m.end(), round(float(m.group(1)) * 100.0, 2), True))
+        matches.sort(key=lambda item: item[0])
+
+        for st, en, val, is_decimal in matches:
+            metric = _find_nearest_metric(clause, st, en)
+            # Only accept bare [0,1] decimals when explicitly bound to a known metric (e.g. 0.94 AUROC / 0.88 F1)
+            if is_decimal and metric is None:
+                continue
+            all_vals.append(val)
+            if metric is None:
+                continue
+            before_words = set(re.findall(r"[a-z]+", clause[:st])[-5:])
+            is_baseline_ctx = bool(before_words & _BASELINE_CUES) or ("replicate" in before_words)
+            if is_baseline_ctx:
+                named_baseline[metric] = val
+            else:
+                # Overwrite with later non-baseline value ("reaching 94.0% sensitivity")
+                named_new[metric] = val
+
+    merged = dict(named_baseline)
+    merged.update(named_new)
+    return merged, all_vals
 
 
 def detect_claim_relation(
@@ -315,52 +705,82 @@ def detect_claim_relation(
     *,
     context_text: str = "",
 ) -> tuple[str | None, float, str]:
-    """Deterministic cross-paper claim comparator (quantitative delta + contradiction/confirmation cues)."""
+    """Deterministic cross-paper claim comparator (metric-aligned delta + word-boundary cues)."""
     new_l = (new_claim_text + " " + context_text).lower()
 
-    new_toks = {t for t in _tokenize_words(new_claim_text) if t not in _CLAIM_STOPWORDS and not t.endswith("%") and not t[0].isdigit()}
-    old_toks = {t for t in _tokenize_words(existing_claim_text) if t not in _CLAIM_STOPWORDS and not t.endswith("%") and not t[0].isdigit()}
+    new_toks = {
+        t
+        for t in _tokenize_words(new_claim_text, filter_stopwords=False)
+        if t not in _CLAIM_STOPWORDS and not t.endswith("%") and not t[0].isdigit()
+    }
+    old_toks = {
+        t
+        for t in _tokenize_words(existing_claim_text, filter_stopwords=False)
+        if t not in _CLAIM_STOPWORDS and not t.endswith("%") and not t[0].isdigit()
+    }
     shared = new_toks & old_toks
+    shared_non_metric = shared - _METRIC_NAMES
     overlap_coeff = len(shared) / max(1, min(len(new_toks), len(old_toks)))
+    topic_aligned = bool(shared_non_metric) and (len(shared) >= 2 or overlap_coeff >= 0.25)
 
-    new_pcts = [float(x) for x in _PCT_RE.findall(new_claim_text)]
-    old_pcts = [float(x) for x in _PCT_RE.findall(existing_claim_text)]
+    has_contra_cue = any(pat.search(new_l) for pat in _CONTRADICTION_PATTERNS)
+    has_supersede_cue = (not has_contra_cue) and any(pat.search(new_l) for pat in _SUPERSEDE_PATTERNS)
+    has_confirm_cue = (not has_contra_cue) and (not has_supersede_cue) and any(pat.search(new_l) for pat in _CONFIRM_PATTERNS)
 
-    has_contra_cue = any(cue in new_l for cue in _CONTRADICTION_CUES)
-    has_confirm_cue = any(cue in new_l for cue in _CONFIRM_CUES)
-    has_supersede_cue = any(cue in new_l for cue in _SUPERSEDE_CUES)
+    new_named, new_pcts = _extract_metric_percentages(new_claim_text)
+    old_named, old_pcts = _extract_metric_percentages(existing_claim_text)
 
-    # Strong quantitative divergence (e.g., 63.1% prospective vs 94.2% retrospective sensitivity)
-    if new_pcts and old_pcts and (len(shared) >= 2 or overlap_coeff >= 0.25):
-        n_val, o_val = new_pcts[0], old_pcts[0]
+    metric_pairs: list[tuple[str | None, float, float]] = []
+    common_metrics = sorted(set(new_named.keys()) & set(old_named.keys()))
+    if common_metrics:
+        for metric_name in common_metrics:
+            metric_pairs.append((metric_name, new_named[metric_name], old_named[metric_name]))
+    elif not new_named and not old_named and len(new_pcts) == 1 and len(old_pcts) == 1:
+        metric_pairs.append((None, new_pcts[0], old_pcts[0]))
+
+    if metric_pairs and topic_aligned:
+        metric_name, n_val, o_val = max(metric_pairs, key=lambda item: abs(item[1] - item[2]))
         delta = abs(n_val - o_val)
+        improved = (n_val < o_val) if (metric_name in _LOWER_IS_BETTER_METRICS) else (n_val > o_val)
+        metric_label = f"{metric_name} " if metric_name else ""
+
+        if has_supersede_cue and improved and delta >= 2.0:
+            conf = min(0.92, round(0.78 + min(delta / 100.0, 0.14), 2))
+            return (
+                "SUPERSEDES",
+                conf,
+                f"Superseding {metric_label}improvement detected ({n_val:.1f}% vs {o_val:.1f}%, +{delta:.1f}pp).",
+            )
+
         if delta >= 10.0 or (has_contra_cue and delta >= 5.0):
             conf = min(0.95, round(0.75 + min(delta / 100.0, 0.16) + (0.04 if has_contra_cue else 0.0), 2))
             return (
                 "CONTRADICTS",
                 conf,
-                f"Quantitative divergence detected ({n_val:.1f}% vs {o_val:.1f}%, delta={delta:.1f}pp).",
+                f"Quantitative {metric_label}divergence detected ({n_val:.1f}% vs {o_val:.1f}%, delta={delta:.1f}pp).",
             )
-        if delta <= 3.0 and (has_confirm_cue or overlap_coeff >= 0.35):
+
+        # Never classify supersede or contradiction language as CONFIRMS!
+        if (not has_contra_cue) and (not has_supersede_cue) and delta <= 3.0 and (has_confirm_cue or overlap_coeff >= 0.35):
             return (
                 "CONFIRMS",
                 0.82,
-                f"Quantitative replication consistent within {delta:.1f}pp ({n_val:.1f}% vs {o_val:.1f}%).",
+                f"Quantitative {metric_label}replication consistent within {delta:.1f}pp ({n_val:.1f}% vs {o_val:.1f}%).",
             )
 
-    if has_contra_cue and (len(shared) >= 2 or overlap_coeff >= 0.25):
+    if has_contra_cue and topic_aligned:
         return (
             "CONTRADICTS",
             0.84,
             "Explicit contradiction or replication-failure language against existing verified claim.",
         )
-    if has_supersede_cue and (len(shared) >= 2 or overlap_coeff >= 0.30):
+    if has_supersede_cue and bool(shared_non_metric) and (len(shared) >= 2 or overlap_coeff >= 0.30):
         return (
             "SUPERSEDES",
             0.78,
             "New claim reports improved/superseding result on overlapping benchmark.",
         )
-    if has_confirm_cue and (len(shared) >= 2 or overlap_coeff >= 0.35):
+    if has_confirm_cue and bool(shared_non_metric) and (len(shared) >= 2 or overlap_coeff >= 0.35):
         return (
             "CONFIRMS",
             0.78,

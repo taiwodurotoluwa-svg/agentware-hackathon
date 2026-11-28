@@ -78,11 +78,11 @@ _BIBTEX_MAP: dict[str, str] = {
 }
 _BIBTEX_RE = re.compile(r"[\\{}%#$&_~^]")
 
-RAW_HTML_TAG_RE = re.compile(r"<[^>]*>")
+RAW_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^\n<>]*>")
 JS_LINK_RE = re.compile(r"\]\(\s*(?:javascript|vbscript|data)\s*:[^)]*\)", re.IGNORECASE)
 EXT_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(?:https?:)?//[^)]*\)", re.IGNORECASE)
 REF_DEF_DANGEROUS_RE = re.compile(
-    r"(?im)^\s*\[[^\]]+\]\s*:\s*(?:javascript:|vbscript:|data:|(?:https?:)?//).*$"
+    r"(?im)^\s*\[[^\]]+\]\s*:\s*(?:(?:javascript|vbscript|data)\s*:|(?:https?:)?//).*$"
 )
 INVALID_HOST_CHARS_RE = re.compile(r"[\s/:@]")
 
@@ -105,9 +105,18 @@ def _is_link_or_junction(path: Path) -> bool:
 
 
 def assert_path_in_jail(target: Path, jail_root: Path, *, allow_root: bool = False) -> Path:
-    """Ensure target is strictly inside jail_root with ZERO symlink or NTFS-junction segments."""
+    """Ensure target is strictly inside jail_root with ZERO traversal, symlink, or NTFS-junction segments."""
     root_resolved = jail_root.resolve()
     candidate = target if target.is_absolute() else (root_resolved / target)
+
+    # Reject any lexical '..' traversal unconditionally BEFORE resolving (blocks non-lexical symlink bypasses, M3!)
+    if ".." in candidate.parts:
+        raise PolicyDeniedError(
+            rule="PATH_JAIL_ESCAPE",
+            tier=1,
+            tool_name="path_jail",
+            reason=f"Path traversal ('..') rejected: {target}",
+        )
 
     # First verify target itself isn't a symlink/junction
     if _is_link_or_junction(candidate):
