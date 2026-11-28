@@ -54,6 +54,7 @@ from litsentinel.integrity.oracles import (
     OracleVerdict,
     apply_oracle_retraction_status,
     normalize_doi,
+    titles_match,
     verdict_matches_paper,
 )
 from litsentinel.integrity.verifier import (
@@ -1492,7 +1493,11 @@ class PatrolRunner:
             if res.get("doi"):
                 if state.retraction_target is not None:
                     state.resolved_target_doi = str(res["doi"])
-                elif state.paper_meta is not None and not state.paper_meta.get("doi"):
+                elif (
+                    state.paper_meta is not None
+                    and not state.paper_meta.get("doi")
+                    and titles_match(res.get("title"), state.paper_meta.get("title"))
+                ):
                     state.paper_meta["doi"] = str(res["doi"])
             state.completed_steps.add("resolve_alert_doi" if state.retraction_target is not None else "resolve_self_meta")
             state.observations.append({"tool": action, "resolved": res.get("resolved"), "doi": res.get("doi")})
@@ -1684,7 +1689,7 @@ class PatrolRunner:
                     f"stage_paper_upsert is restricted to PDF or arXiv paper artifacts (got modality={state.modality!r}, source_type={state.source_type!r})"
                 )
             base_meta = dict(state.paper_meta or {})
-            extracted_doi = normalize_doi(base_meta.get("doi"))
+            trusted_source_doi = normalize_doi(base_meta.get("doi"))
             meta = dict(base_meta)
             if isinstance(args.paper_meta, dict):
                 meta.update({k: v for k, v in args.paper_meta.items() if v is not None})
@@ -1692,15 +1697,15 @@ class PatrolRunner:
                 val = getattr(args, fld)
                 if val is not None:
                     meta[fld] = val
-            # Never allow LLM args to overwrite or suppress a deterministically extracted source DOI (Blocker-1!)
-            if extracted_doi:
-                meta["doi"] = extracted_doi
+            # F-04 strict DOI provenance: NEVER allow LLM args to inject, overwrite, or suppress a paper DOI;
+            # DOI may ONLY come from deterministic source extraction or a title-verified Tier-0 oracle lookup! (Major-1)
+            meta["doi"] = trusted_source_doi
 
             paper_id = f"pap_{art_id.removeprefix('art_')}"
             citekey = sanitize_citekey(str(meta.get("citekey") or "paper_item"))
             authors_list = _coerce_authors(meta.get("authors"))
             staged_title = self.scrubber.scrub_text(str(meta.get("title") or "Untitled Paper"))
-            staged_doi = normalize_doi(meta.get("doi"))
+            staged_doi = trusted_source_doi
             verdict = state.paper_verdict
             # F-04 confused-deputy guard: verify verdict belongs to THIS staged paper; re-query oracle directly if missing/mismatched!
             oracle_rechecked = False
@@ -1714,6 +1719,12 @@ class PatrolRunner:
                 )
                 state.paper_verdict = verdict
                 oracle_rechecked = True
+
+            # Only attach bundle.paper_verdict if identity matches after re-check; otherwise keep UNKNOWN safely (no _commit_bundle crash!)
+            verdict_confirmed = verdict is not None and verdict_matches_paper(
+                verdict, paper_doi=staged_doi, paper_title=staged_title
+            )
+            effective_verdict = verdict if verdict_confirmed else None
             bundle.paper_row = {
                 "paper_id": paper_id,
                 "artifact_id": art_id,
@@ -1725,12 +1736,12 @@ class PatrolRunner:
                 "arxiv_id": meta.get("arxiv_id"),
                 "venue": self.scrubber.scrub_text(str(meta.get("venue") or "Preprint")),
                 "retraction_status": "UNKNOWN",
-                "verification_confidence": verdict.verification_confidence if verdict else "unverified",
+                "verification_confidence": effective_verdict.verification_confidence if effective_verdict else "unverified",
                 "zombie_citations_count": 0,
                 "markdown_path": f"papers/{citekey}.md",
                 "added_at": utc_now_iso(),
             }
-            bundle.paper_verdict = verdict
+            bundle.paper_verdict = effective_verdict
             bundle.references.clear()
             bundle.verified_claims.clear()
 
@@ -1832,8 +1843,9 @@ class PatrolRunner:
                         "thought": thought,
                         "paper_id": paper_id,
                         "citekey": citekey,
-                        "retraction_status": verdict.status if verdict else "UNKNOWN",
+                        "retraction_status": effective_verdict.status if effective_verdict else "UNKNOWN",
                         "oracle_rechecked_for_identity": oracle_rechecked,
+                        "oracle_identity_unconfirmed": not verdict_confirmed,
                     },
                     "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
                 }

@@ -63,7 +63,7 @@
 - [x] Hardened every real cross-module bypass/edge case discovered; logged authentic near-misses in `SAFETY.md` for the Side Quest write-up.
 - [x] Wrote & passed **`tests/test_kill_chaos.py`**: 20× randomized mid-flight Mode 1 & Mode 2 kills (`<500ms` halt, 0 orphan workers, `PRAGMA integrity_check == "ok"`, 0 `.tmp` leftovers, 100% valid SHA-256 chain) + direct `.KILL_SWITCH` mid-5s bomb/LLM + live Uvicorn CLI `--rollback`.
 - [x] Committed baseline `TRAP_PACK_RESULTS.md` + `audit/trap_pack_run.jsonl` (re-run once organizers release official Trap Pack into `trap_pack/`).
-- [x] **Verify:** Full `pytest -v -W error` 100% green across unit, adversarial, chaos, and E2E tests (69 passed).
+- [x] **Verify:** Full `pytest -v -W error` 100% green across unit, adversarial, chaos, and E2E tests (71 passed).
 
 ### [ ] D6 — <3-Min Clean-Clone Repro, Final Docs & Launch (`feat/d6-repro-docs-video`, H60–H72)
 - [x] Created `Dockerfile`, `.dockerignore`, and `scripts/verify_submission.py`; verified dual consecutive `--fresh` runs `<3 min`.

@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --create-home --shell /bin/bash litsentinel
 
 COPY requirements.txt ./
-RUN pip install --upgrade pip "setuptools>=68.0" && pip install -r requirements.txt
+RUN pip install --upgrade pip "setuptools>=70.1" wheel && pip install -r requirements.txt
 
 COPY --chown=litsentinel:litsentinel . .
 RUN pip install --no-deps --no-build-isolation . \

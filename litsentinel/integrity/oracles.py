@@ -220,6 +220,15 @@ def assert_trusted_oracle_verdict(verdict: Any) -> OracleVerdict:
     return verdict
 
 
+def titles_match(title_a: str | None, title_b: str | None) -> bool:
+    """Return True iff two paper titles match after RETRACTED/WITHDRAWN prefix stripping & normalization."""
+    norm_a = normalize_title(_TITLE_PREFIX_RE.sub("", title_a or ""))
+    norm_b = normalize_title(_TITLE_PREFIX_RE.sub("", title_b or ""))
+    if not norm_a or not norm_b:
+        return False
+    return norm_a == norm_b or _title_token_jaccard(norm_a, norm_b, min_tokens=3) >= 0.72
+
+
 def verdict_matches_paper(
     verdict: OracleVerdict,
     *,
@@ -232,11 +241,7 @@ def verdict_matches_paper(
     if p_doi and v_doi:
         return p_doi == v_doi
 
-    p_title = normalize_title(_TITLE_PREFIX_RE.sub("", paper_title or ""))
-    v_title = normalize_title(_TITLE_PREFIX_RE.sub("", verdict.title or ""))
-    if p_title and v_title:
-        return p_title == v_title or _title_token_jaccard(p_title, v_title, min_tokens=3) >= 0.72
-    return False
+    return titles_match(paper_title, verdict.title)
 
 
 def _apply_oracle_retraction_status_on_conn(

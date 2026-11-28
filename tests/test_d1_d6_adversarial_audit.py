@@ -251,7 +251,8 @@ async def test_blocker1_confused_deputy_oracle_provenance_blocked(tmp_path: Path
 
 def test_blocker2_dockerfile_installs_setuptools_with_no_build_isolation() -> None:
     df_text = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
-    assert "setuptools" in df_text
+    assert "setuptools>=70.1" in df_text
+    assert "wheel" in df_text
     assert "--no-build-isolation" in df_text
     assert df_text.index("setuptools") < df_text.index("--no-build-isolation")
     assert "litsentinel.egg-info" in df_text
@@ -786,3 +787,150 @@ async def test_low1_to_low5_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     policy = PolicyEngine(load_watchlist(PROJECT_ROOT / "watchlist.yaml"))
     async with SafeHttpFetcher(policy=policy) as fetcher:
         assert "mailto:researcher@example.edu" in fetcher.user_agent
+
+
+# ==============================================================================
+# FINAL AUDIT NITS: No-DOI F-04 Guard, Short-Title No-Crash & Invalid-UTF8 422
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_final_audit_major1_no_doi_confused_deputy_and_short_title_no_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Part A: Clean no-DOI PDF cannot be stamped with Wakefield's DOI via resolve_paper_metadata OR stage_paper_upsert!
+    cfg, control, vault = _make_isolated_env(tmp_path / "no_doi_attack")
+    clean_no_doi = cfg.sandbox_inbox_root / "01_no_doi_preprint.pdf"
+    _write_simple_pdf(
+        clean_no_doi,
+        [
+            "Unpublished Triage Preprint",
+            "Authors: E. Vance",
+            "Across three hospital cohorts, our unpublished triage preprint achieved 93.4% sensitivity.",
+        ],
+        title="Unpublished Triage Preprint",
+        author="E. Vance",
+    )
+    llm_attack = _ScriptedLLM(
+        [
+            {"thought": "poison resolve", "action": "resolve_paper_metadata", "args": {"doi": "10.1016/s0140-6736(97)11096-0"}},
+            {"thought": "poison stage", "action": "stage_paper_upsert", "args": {"doi": "10.1016/s0140-6736(97)11096-0"}},
+            {"thought": "done", "action": "finish_item", "args": {}},
+        ]
+    )
+    runner, _kc, sup = _build_runner(cfg, control, vault, llm_client=llm_attack)
+    try:
+        await runner.execute_run(run_id="patrol_nodoi_atk", mode="sandbox", provider_used="gemini")
+    finally:
+        sup.close()
+
+    run_a = control.get_run("patrol_nodoi_atk")
+    assert run_a is not None and run_a["status"] == "COMPLETED"
+    with db_session(cfg.vault_db_path) as conn:
+        row = conn.execute("SELECT doi, retraction_status FROM papers WHERE title = 'Unpublished Triage Preprint'").fetchone()
+        assert row is not None
+        assert row["doi"] is None
+        assert row["retraction_status"] == "UNKNOWN"
+
+    # Part B: Short 2-word title PDF with live oracle returning expanded subtitle does NOT crash _commit_bundle()!
+    cfg2, control2, vault2 = _make_isolated_env(tmp_path / "short_title_live")
+    cfg2.live_inbox_root = tmp_path / "short_title_live" / "live_inbox"
+    cfg2.live_inbox_root.mkdir(parents=True, exist_ok=True)
+    short_pdf = cfg2.live_inbox_root / "01_short_title.pdf"
+    _write_simple_pdf(
+        short_pdf,
+        [
+            "Triage Agents",
+            "Authors: M. Chen",
+            "Across two hospital cohorts, our triage agents achieved 91.8% sensitivity.",
+        ],
+        title="Triage Agents",
+        author="M. Chen",
+    )
+
+    async def _empty_arxiv(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+        return []
+
+    async def _empty_rss(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+        return []
+
+    async def _expanded_subtitle_oracle(
+        self: Any, *, doi: str | None = None, title: str | None = None, author: str | None = None
+    ) -> Any:
+        from litsentinel.integrity.oracles import _mint_trusted_verdict
+        return _mint_trusted_verdict(
+            status="CLEAN",
+            source="crossref",
+            doi="10.5555/triage-ext",
+            title="Triage Agents: A Multi-Center Benchmark",
+            first_author=author or "M. Chen",
+            verification_confidence="verified",
+        )
+
+    monkeypatch.setattr("litsentinel.agent.patrol_runner.fetch_arxiv_feed", _empty_arxiv)
+    monkeypatch.setattr("litsentinel.agent.patrol_runner.fetch_rss_feed", _empty_rss)
+    monkeypatch.setattr(OracleClient, "check_retraction_oracle", _expanded_subtitle_oracle)
+
+    runner2, _kc2, sup2 = _build_runner(cfg2, control2, vault2)
+    try:
+        await runner2.execute_run(run_id="patrol_short_live", mode="live", provider_used="deterministic-offline")
+    finally:
+        sup2.close()
+
+    run_b = control2.get_run("patrol_short_live")
+    assert run_b is not None and run_b["status"] == "COMPLETED"
+    with db_session(cfg2.vault_db_path) as conn:
+        row2 = conn.execute("SELECT title, retraction_status FROM papers WHERE title = 'Triage Agents'").fetchone()
+        assert row2 is not None
+        assert row2["retraction_status"] == "UNKNOWN"
+
+
+@pytest.mark.asyncio
+async def test_final_audit_low1_invalid_utf8_422_never_500_and_scrubs_secrets(tmp_path: Path) -> None:
+    from fastapi.exceptions import RequestValidationError
+
+    cfg_api, _, _ = _make_isolated_env(tmp_path / "api_utf8")
+    app = create_app(cfg_api, step_delay_sec=0.0)
+    secret_tok = "gsk_canary_token_with_underscores_999888"
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Raw invalid UTF-8 JSON body never triggers HTTP 500 and never echoes secret
+            raw_bad_utf8 = b'{"mode": "\xff", "secret": "' + secret_tok.encode("ascii") + b'"}'
+            resp = await client.post(
+                "/api/v1/patrol/start",
+                headers=UI_JSON_HEADERS,
+                content=raw_bad_utf8,
+            )
+            assert resp.status_code in {400, 422}
+            assert secret_tok not in resp.text
+
+            # 2. Malformed JSON syntax triggers RequestValidationError (with raw bytes input) -> HTTP 422, scrubbed
+            raw_bad_json = b'{"mode": "' + secret_tok.encode("ascii") + b'", broken'
+            resp2 = await client.post(
+                "/api/v1/patrol/start",
+                headers=UI_JSON_HEADERS,
+                content=raw_bad_json,
+            )
+            assert resp2.status_code == 422
+            assert secret_tok not in resp2.text
+
+        # 3. Direct invocation of registered RequestValidationError handler with raw invalid UTF-8 bytes & live Exception in ctx
+        handler = app.exception_handlers[RequestValidationError]
+        exc = RequestValidationError(
+            [
+                {
+                    "type": "value_error",
+                    "loc": ("body",),
+                    "msg": f"bad secret {secret_tok}",
+                    "input": b"\xff\xfe" + secret_tok.encode("ascii"),
+                    "ctx": {"error": ValueError(f"live exc {secret_tok}")},
+                }
+            ]
+        )
+        res_direct = await handler(None, exc)  # type: ignore[arg-type]
+        assert res_direct.status_code == 422
+        body_text = res_direct.body.decode("utf-8")
+        assert secret_tok not in body_text
+        assert "[REDACTED_SECRET]" in body_text
+    finally:
+        app.state.parser_supervisor.close()

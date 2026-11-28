@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
@@ -254,7 +255,15 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def scrubbed_validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
-        detail = scrubber.scrub_obj(exc.errors())
+        # Encode raw bytes (e.g. invalid UTF-8 bodies) & live Exception ctx objects safely so 422 NEVER becomes 500 (Low-1!)
+        encoded = jsonable_encoder(
+            exc.errors(),
+            custom_encoder={
+                bytes: lambda v: v.decode("utf-8", errors="replace"),
+                BaseException: lambda v: str(v),
+            },
+        )
+        detail = scrubber.scrub_obj(encoded)
         return JSONResponse(status_code=422, content={"detail": detail})
 
     @app.exception_handler(Exception)
