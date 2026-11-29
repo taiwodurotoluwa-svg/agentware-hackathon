@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LitSentinel — Overnight Autonomous Literature-Integrity &amp; Forensic Lab</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <!-- Top 2.5px Live Patrol Progress Rail (Driven via CSSOM --progress) -->
+  <div id="topProgressRail" class="top-progress-rail" role="progressbar" aria-label="Patrol progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+
+  <!-- ===================================================================
+       LEAN 5-GROUP STICKY FLOATING COMMAND DOCK (ZERO 1280px WRAP)
+  =================================================================== -->
+  <header class="command-dock-wrap">
+    <div class="command-dock">
+      <!-- Group 1: Wordmark & Live Pulse -->
+      <div class="brand-group">
+        <div class="brand-emblem" aria-hidden="true">
+          <span>LS</span>
+          <span id="brandPulseDot" class="brand-pulse-dot"></span>
+        </div>
+        <div class="brand-titles">
+          <div class="brand-name">LitSentinel</div>
+          <div class="brand-sub">FORENSIC SENTINEL LAB</div>
+        </div>
+      </div>
+
+      <!-- Group 2: 4 Spacious Top-Level Tabs -->
+      <nav class="primary-tabs" aria-label="Primary workspaces" role="tablist">
+        <button type="button" id="tabBtn-mission" class="tab-pill is-active" role="tab" aria-selected="true" data-tab="mission">
+          <span class="tab-num">01</span>
+          <span>Mission Control</span>
+        </button>
+        <button type="button" id="tabBtn-quarantine" class="tab-pill" role="tab" aria-selected="false" data-tab="quarantine">
+          <span class="tab-num">02</span>
+          <span>Quarantine &amp; Approvals</span>
+          <span id="badgeQuarantineCount" class="tab-badge badge-quarantine" hidden>0</span>
+        </button>
+        <button type="button" id="tabBtn-vault" class="tab-pill" role="tab" aria-selected="false" data-tab="vault">
+          <span class="tab-num">03</span>
+          <span>Living Vault</span>
+          <span id="badgeVaultAlerts" class="tab-badge badge-danger" hidden>0</span>
+        </button>
+        <button type="button" id="tabBtn-replay" class="tab-pill" role="tab" aria-selected="false" data-tab="replay">
+          <span class="tab-num">04</span>
+          <span>Audit Replay</span>
+        </button>
+      </nav>
+
+      <!-- Group 3: Animated Agent State Pill with Cycling Stage Squircle -->
+      <div id="agentStatePill" class="agent-state-pill" data-status="IDLE" aria-live="polite">
+        <span id="stateStageSquircle" class="state-stage-squircle" aria-hidden="true">●</span>
+        <div class="state-text-wrap">
+          <span id="stateStatusLabel" class="state-status-label">IDLE</span>
+          <span id="stateStageSub" class="state-stage-sub">Ready</span>
+        </div>
+      </div>
+
+      <!-- Group 4: Theme Switcher + Sound Equalizer + Liquid-Wipe Pill CTA -->
+      <div class="action-cta-group">
+        <button type="button" id="themeToggleBtn" class="theme-toggle-btn" aria-label="Switch between Daylight Lab and Midnight Observatory themes" aria-pressed="false" title="Switch Theme (Daylight Lab ↔ Midnight Observatory)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+        </button>
+
+        <button type="button" id="soundToggleBtn" class="eq-sound-btn" aria-label="Toggle procedural audio feedback" aria-pressed="false" title="Toggle Web Audio micro-feedback (OFF by default)">
+          <span class="eq-bar"></span>
+          <span class="eq-bar"></span>
+          <span class="eq-bar"></span>
+          <span class="eq-bar"></span>
+        </button>
+
+        <button type="button" id="runPatrolBtn" class="btn-pill">
+          <span id="runPatrolLabel">Run Patrol</span>
+          <span class="btn-pill-circle" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 12h14"></path>
+              <path d="m12 5 7 7-7 7"></path>
+            </svg>
+          </span>
+        </button>
+      </div>
+
+      <!-- Group 5: True 1-Click Emergency Kill Switch + Split Rollback Caret -->
+      <div class="kill-switch-split" role="group" aria-label="Emergency Kill Switch controls">
+        <button type="button" id="emergencyKillBtn" class="btn-kill-primary" title="Instant 1-Click Emergency Halt (Alt+Shift+K — Keeps committed checkpoints)">
+          <span class="kill-beacon" aria-hidden="true"></span>
+          <span>EMERGENCY KILL</span>
+          <kbd class="kill-kbd">Alt+Shift+K</kbd>
+        </button>
+        <div class="kill-dropdown-wrap">
+          <button type="button" id="killCaretBtn" class="btn-kill-caret" aria-label="Kill Switch Mode Options" aria-expanded="false" title="Kill & Rollback Run (Bit-for-Bit SQLite backup() restore)">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+          <div id="killModeMenu" class="kill-mode-menu" hidden inert>
+            <div class="kill-menu-header">TWO-MODE KILL SWITCH</div>
+            <button type="button" id="killModeCheckpointBtn" class="kill-menu-item">
+              <span class="kill-menu-title">Mode 1 · Emergency Halt (Keep Checkpoints)</span>
+              <span class="kill-menu-desc">Cancels LLM &amp; terminates parser worker in &lt;50ms; preserves committed items for instant Resume.</span>
+            </button>
+            <button type="button" id="killModeRollbackBtn" class="kill-menu-item kill-menu-rollback">
+              <span class="kill-menu-title">Mode 2 · Kill &amp; Rollback Run (Bit-for-Bit)</span>
+              <span class="kill-menu-desc">Restores vault.db via online sqlite3.backup(), prunes orphan files, and verifies PRE == POST SHA-256.</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- ===================================================================
+       CRYPTOGRAPHIC TOMBSTONE RECEIPT SPOTLIGHT BANNER (OBSIDIAN ANCHOR)
+  =================================================================== -->
+  <section id="tombstoneBannerSection" class="tombstone-banner-wrap" hidden inert aria-live="assertive"></section>
+
+  <!-- ===================================================================
+       INLINE TOAST / FEEDBACK BANNER
+  =================================================================== -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <!-- ===================================================================
+       MAIN WORKSPACE CONTAINER (4 TOP-LEVEL TABS)
+  =================================================================== -->
+  <main class="workspace-main">
+    <!-- TAB 1: MISSION CONTROL -->
+    <section id="panel-mission" class="tab-panel" role="tabpanel" aria-labelledby="tabBtn-mission"></section>
+
+    <!-- TAB 2: QUARANTINE FORENSICS LAB & HUMAN APPROVAL GATE -->
+    <section id="panel-quarantine" class="tab-panel" role="tabpanel" aria-labelledby="tabBtn-quarantine" hidden inert></section>
+
+    <!-- TAB 3: LIVING VAULT WORKBENCH -->
+    <section id="panel-vault" class="tab-panel" role="tabpanel" aria-labelledby="tabBtn-vault" hidden inert></section>
+
+    <!-- TAB 4: SCOPED AUDIT REPLAY SCRUBBER & SHA-256 TAMPER LAB -->
+    <section id="panel-replay" class="tab-panel" role="tabpanel" aria-labelledby="tabBtn-replay" hidden inert></section>
+  </main>
+
+  <!-- ===================================================================
+       SLIDE-OVER DRAWERS (EVENT FORENSICS & POLICY / WATCHLIST INSPECTOR)
+  =================================================================== -->
+  <div id="drawerBackdrop" class="drawer-backdrop" hidden></div>
+  <aside id="forensicsDrawer" class="slide-drawer" role="dialog" aria-modal="true" aria-label="Event Forensics Inspector" hidden inert></aside>
+  <aside id="policyDrawer" class="slide-drawer" role="dialog" aria-modal="true" aria-label="Policy and Watchlist Inspector" hidden inert></aside>
+
+  <!-- ===================================================================
+       OBSIDIAN FOOTER BAND (90/10 CONTRAST RESTRAINT)
+  =================================================================== -->
+  <footer class="sentinel-footer">
+    <div class="footer-inner">
+      <div class="footer-brand">
+        <span class="footer-dot"></span>
+        <span class="footer-title">LitSentinel v1.0</span>
+        <span class="footer-sep">·</span>
+        <span>Autonomous Overnight Literature-Integrity, Retraction-Radar &amp; Living-Vault Agent</span>
+      </div>
+      <div class="footer-meta">
+        <span>Zero-Trust Tier-0 Oracles</span>
+        <span class="footer-sep">·</span>
+        <span>Split SQLite WAL + Online backup()</span>
+        <span class="footer-sep">·</span>
+        <span>Strict CSP &amp; Zero-innerHTML UI</span>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
