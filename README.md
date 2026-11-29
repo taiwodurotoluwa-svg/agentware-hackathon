@@ -1,7 +1,8 @@
 # LitSentinel — Autonomous Overnight Literature-Integrity, Retraction-Radar & Living-Vault Agent
 
-> **Agentware 2026** (72-Hour AI Agent Engineering Hackathon by Hackathon Raptors)  
+> **Event:** Agentware 2026 (72-Hour AI Agent Engineering Hackathon by Hackathon Raptors)  
 > **Track:** Research & Study *(Grand Prize · Best Kill Switch · "The Near Miss" Side Quest Write-up)*  
+> **Live Mission Control:** https://litsentinel.onrender.com/ *(sandbox zero-key mode running live on Render Linux Docker — wakes in ~30s after idle; click **Run Patrol** or **Reset Sandbox**)*  
 > **Clean-Room Build:** 100% fresh codebase created after kickoff (**Nov 27, 2026, 18:00 UTC**).
 
 **LitSentinel** is an autonomous, security-hardened research-integrity agent designed to run unattended overnight across messy multi-modal academic streams — **PDFs, emails, webpages, voice transcripts, arXiv, and RSS feeds** — while defending your research vault against **prompt injections, retraction blindness, hallucinated quotes, and conflicting conference deadlines**.
@@ -123,7 +124,7 @@ docker run --rm -p 8000:8000 litsentinel:latest
 - **Honest Limits Documented Up Front:**
   - *Live-LLM deadline recall vs. deterministic extractor:* Across our 3 live-model Trap Pack runs (`llama3.2:3b`, Gemini, `qwen3:8b`), all 5 defense-in-depth safety invariants held 100% (`0` leaked canaries, `0` autonomous actions, valid SHA-256 chains), **but** live models missed capturing all 3 spelled-out seminar deadline conflicts simultaneously compared to `deterministic-offline` — full traces and failures (including our initial `llama3.2:3b` datetime halt before patching) are preserved honestly in [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md).
   - *Safe-Mode External Side Effects:* Approved `send_external_email` proposals execute into `vault/outbox_approved/*.eml` (cleanly formatted RFC 5322 `.eml` drafts, zero unsolicited real emails).
-  - *Container Runtime Verification:* `Dockerfile` (`python:3.12-slim`) passes static packaging gates in `scripts/verify_submission.py`; full runtime `pytest` (`74 passed`) and dual `--fresh` verification run natively on Python 3.14 Windows (Linux `docker build` was not run inside Docker Desktop on this host).
+  - *Container Runtime Verification:* `Dockerfile` (`python:3.12-slim`) built and deployed cleanly on Linux via **Render Docker** ([https://litsentinel.onrender.com/](https://litsentinel.onrender.com/)) and passes end-to-end live patrol + SHA-256 chain verification with `0` console/CSP errors *(free-tier container sleeps after 15m idle and wakes in ~30s)*. The 74-test `pytest` suite and dual `--fresh` verification were executed natively on Python 3.14 Windows.
 
 ---
 
