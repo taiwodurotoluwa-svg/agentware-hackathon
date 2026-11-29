@@ -81,19 +81,31 @@ export async function playSoundTick(kind = 'tick') {
     if (audioCtx.state === 'suspended') {
       await audioCtx.resume();
     }
+    if (audioCtx.state !== 'running') return;
 
-    const now = audioCtx.currentTime + 0.01;
+    const now = audioCtx.currentTime + 0.005;
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
     osc.connect(gain);
     gain.connect(audioCtx.destination);
 
+    // Click-free ADSR envelope & deterministic node cleanup
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch (_err) {
+        // Ignore already-disconnected nodes
+      }
+    };
+
     if (kind === 'kill') {
       osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(240, now);
       osc.frequency.exponentialRampToValueAtTime(82, now + 0.22);
-      gain.gain.setValueAtTime(0.16, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.18, now + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
       osc.start(now);
       osc.stop(now + 0.25);
     } else if (kind === 'approve') {
@@ -101,23 +113,26 @@ export async function playSoundTick(kind = 'tick') {
       osc.type = 'sine';
       osc.frequency.setValueAtTime(523.25, now);
       osc.frequency.setValueAtTime(783.99, now + 0.08);
-      gain.gain.setValueAtTime(0.14, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.16, now + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
       osc.start(now);
       osc.stop(now + 0.25);
     } else if (kind === 'quarantine') {
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(392, now);
       osc.frequency.exponentialRampToValueAtTime(210, now + 0.16);
-      gain.gain.setValueAtTime(0.14, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.16, now + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
       osc.start(now);
       osc.stop(now + 0.19);
     } else {
       osc.type = 'sine';
       osc.frequency.setValueAtTime(740, now);
-      gain.gain.setValueAtTime(0.1, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.12, now + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
       osc.start(now);
       osc.stop(now + 0.08);
     }

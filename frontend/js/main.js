@@ -316,10 +316,13 @@ async function handleResetAndResume(runId) {
 }
 
 async function handleResetSandbox() {
+  stopAutoPlay();
   try {
     const res = await api.resetSandbox();
     if (res) {
       store.resetLiveAuditStream();
+      store.openAccordions.clear();
+      store.flippedCards.clear();
       rebuildStreamDOM();
       store.setState(
         {
@@ -729,9 +732,9 @@ function wireGlobalControls() {
     backdrop.addEventListener('click', () => closeDrawers());
   }
 
-  // Global keyboard shortcuts: `Alt+Shift+K` for instant Kill Switch, `Escape` for drawers/menus
+  // Global keyboard shortcuts: `Alt+Shift+K` (uses e.code for macOS Option+Shift compatibility!) & `Escape`
   document.addEventListener('keydown', (e) => {
-    if (e.altKey && e.shiftKey && (e.key === 'K' || e.key === 'k')) {
+    if (e.altKey && e.shiftKey && (e.code === 'KeyK' || e.key === 'K' || e.key === 'k')) {
       e.preventDefault();
       handleKillSwitch('halt_keep_checkpoints');
     } else if (e.key === 'Escape') {

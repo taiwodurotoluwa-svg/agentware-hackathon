@@ -460,6 +460,7 @@ function ensureReplayMounted(container, showToast, onNavigateTab) {
       className: 'btn-pill',
       events: {
         click: async () => {
+          stopAutoPlay();
           const rid = store.getState().replayRunId;
           if (!rid) return;
           try {
@@ -485,6 +486,7 @@ function ensureReplayMounted(container, showToast, onNavigateTab) {
       className: 'btn-kill-primary btn-kill-solo',
       events: {
         click: async () => {
+          stopAutoPlay();
           const st = store.getState();
           if (!st.replayRunId || !st.replayEvents.length) return;
           const targetSeq = st.replayEvents.length > 7 ? 7 : Math.max(0, Math.floor(st.replayEvents.length / 2));

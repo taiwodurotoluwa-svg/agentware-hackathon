@@ -11,7 +11,10 @@
  */
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const FORBIDDEN_ATTR_RE = /^(on[a-z]+|style|srcdoc|innerhtml|outerhtml)$/i;
+const FORBIDDEN_ATTR_RE = /^(on[a-z]+|style|srcdoc|innerhtml|outerhtml|outertext|insertadjacenthtml)$/i;
+const BLOCKED_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'base', 'meta', 'foreignobject']);
+const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster']);
+const UNSAFE_CSS_VAL_RE = /[;{}\r\n]|url\s*\(/i;
 
 /**
  * Validate an external URL strictly requiring an explicit `http://` or `https://` scheme
@@ -61,7 +64,15 @@ export function safeUrl(rawUrl, { allowSameOriginRelative = false } = {}) {
  */
 export function setCssVar(node, varName, value) {
   if (!node || !node.style) return;
-  node.style.setProperty(varName, String(value));
+  const name = String(varName || '');
+  if (!name.startsWith('--')) {
+    throw new Error(`Security invariant violation: setCssVar requires "--" prefix, got "${name}"`);
+  }
+  const strVal = String(value);
+  if (UNSAFE_CSS_VAL_RE.test(strVal)) {
+    throw new Error(`Security invariant violation: unsafe CSS value for "${name}"`);
+  }
+  node.style.setProperty(name, strVal);
 }
 
 /**
@@ -83,11 +94,16 @@ export function clearNode(node) {
  * @returns {HTMLElement}
  */
 export function el(tag, props = null, children = []) {
+  const tagLower = String(tag || '').toLowerCase();
+  if (BLOCKED_TAGS.has(tagLower)) {
+    throw new Error(`Security invariant violation: blocked tag "<${tag}>" in el()`);
+  }
   const node = document.createElement(tag);
 
   if (props && typeof props === 'object') {
     for (const [key, val] of Object.entries(props)) {
       if (val === undefined || val === null || val === false) continue;
+      const keyLower = key.toLowerCase();
 
       if (key === 'className' || key === 'class') {
         node.className = String(val);
@@ -120,17 +136,20 @@ export function el(tag, props = null, children = []) {
       } else if (key === 'hidden' || key === 'disabled' || key === 'checked' || key === 'selected') {
         node[key] = Boolean(val);
         if (val) node.setAttribute(key, '');
-      } else if (['href', 'src', 'action', 'formaction'].includes(key.toLowerCase())) {
+      } else if (URL_ATTRS.has(keyLower)) {
         const clean = safeUrl(String(val), { allowSameOriginRelative: true });
         if (clean) {
-          node.setAttribute(key.toLowerCase(), clean);
+          node.setAttribute(keyLower, clean);
         } else {
           node.setAttribute('data-blocked-url', 'unsafe-scheme');
         }
-      } else if (FORBIDDEN_ATTR_RE.test(key)) {
+      } else if (FORBIDDEN_ATTR_RE.test(keyLower)) {
         throw new Error(`Security invariant violation: forbidden attribute "${key}" in el()`);
       } else {
         node.setAttribute(key, val === true ? '' : String(val));
+        if (keyLower === 'target' && String(val).toLowerCase() === '_blank' && !props.rel) {
+          node.setAttribute('rel', 'noopener noreferrer');
+        }
       }
     }
   }
@@ -188,11 +207,26 @@ export function safeLink(url, labelText, className = 'safe-ext-link') {
  * @returns {SVGElement}
  */
 export function svgEl(tag, attrs = {}, children = []) {
+  const tagLower = String(tag || '').toLowerCase();
+  if (BLOCKED_TAGS.has(tagLower)) {
+    throw new Error(`Security invariant violation: blocked SVG tag "<${tag}>" in svgEl()`);
+  }
   const node = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) {
-    if (v !== undefined && v !== null) {
-      node.setAttribute(k, String(v));
+    if (v === undefined || v === null) continue;
+    const kLower = k.toLowerCase();
+    if (FORBIDDEN_ATTR_RE.test(kLower)) {
+      throw new Error(`Security invariant violation: forbidden attribute "${k}" in svgEl()`);
     }
+    if (URL_ATTRS.has(kLower)) {
+      const clean = safeUrl(String(v), { allowSameOriginRelative: true });
+      if (!clean) {
+        throw new Error(`Security invariant violation: unsafe URL in SVG "${k}"`);
+      }
+      node.setAttribute(k, clean);
+      continue;
+    }
+    node.setAttribute(k, String(v));
   }
   for (const child of children) {
     if (child) node.appendChild(child);

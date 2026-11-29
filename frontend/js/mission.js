@@ -758,13 +758,24 @@ function renderEmptyStreamPlaceholder() {
 }
 
 /**
+ * Strip Unicode BiDi override & C0/C1 control characters from display filenames (Audit S2).
+ * @param {string} name
+ * @returns {string}
+ */
+function sanitizeFilenameDisplay(name) {
+  return String(name || 'upload.txt')
+    .replace(/[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g, '')
+    .slice(0, 180) || 'upload.txt';
+}
+
+/**
  * Validate and upload a novel file through the Judge Dropzone (`POST /api/v1/inbox/upload`).
- * Renders `file.name` strictly via `textContent` (prevents filename XSS!).
+ * Renders `file.name` strictly via `textContent` after BiDi/control-char stripping (prevents XSS & spoofing).
  * @param {File} file
  * @param {(msg: string) => void} showToast
  */
 async function handleFileUpload(file, showToast) {
-  const rawName = String(file.name || 'upload.txt');
+  const rawName = sanitizeFilenameDisplay(file.name);
   const dotIdx = rawName.lastIndexOf('.');
   const ext = dotIdx >= 0 ? rawName.slice(dotIdx).toLowerCase() : '';
 
@@ -788,8 +799,9 @@ async function handleFileUpload(file, showToast) {
   try {
     const res = await api.uploadInboxFile(file);
     if (res) {
-      refs.dropzoneStatus.textContent = `✓ Queued "${res.queued_filename}" (${res.modality.toUpperCase()} · ${res.size_bytes} bytes)`;
-      showToast(`Queued "${res.queued_filename}" for next patrol`);
+      const queuedSafe = sanitizeFilenameDisplay(res.queued_filename);
+      refs.dropzoneStatus.textContent = `Queued "${queuedSafe}" (${res.modality.toUpperCase()} · ${res.size_bytes} bytes)`;
+      showToast(`Queued "${queuedSafe}" for next patrol`);
     }
   } catch (err) {
     refs.dropzoneStatus.textContent = `Upload failed for "${rawName}": ${err.message}`;

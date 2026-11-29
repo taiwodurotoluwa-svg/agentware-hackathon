@@ -17,9 +17,10 @@ import { store } from './store.js';
 import { api, ApiError } from './api.js';
 import { playSoundTick } from './motion.js';
 
-// Persistent UI state across live SSE refreshes (MAJOR-4)
+// Persistent UI state across live SSE refreshes (MAJOR-4 & Audit A2)
 const approvalNoteDrafts = new Map(); // approval_id -> draft text
 let currentSplitPct = 50;
+let pendingFlipFocusTarget = null; // 'front' | 'back' | null
 
 function addCrosshairs(card) {
   return card;
@@ -455,6 +456,16 @@ export function renderQuarantineTab(container, showToast, onNavigateTab) {
   container.appendChild(approvalsSection);
   container.appendChild(nextChapterBridge);
 
+  // Deterministic focus restoration after 3D flip toggle (Audit A2 — prevents focus drop to body on inert)
+  if (pendingFlipFocusTarget) {
+    const flipTargetSide = pendingFlipFocusTarget;
+    pendingFlipFocusTarget = null;
+    const flipBtn = container.querySelector(`[data-flip-focus="${flipTargetSide}"]`);
+    if (flipBtn) {
+      window.requestAnimationFrame(() => flipBtn.focus({ preventScroll: true }));
+    }
+  }
+
   // Restore focus & caret if the operator was actively typing in an approval note input
   if (focusedApprovalId) {
     const restored = container.querySelector(`[data-approval-note-id="${CSS.escape(focusedApprovalId)}"]`);
@@ -548,20 +559,22 @@ function buildXRayInspectorCard(detail, scannerMode) {
     }),
   ]);
 
-  // Bidirectional scroll sync between daylight and X-ray layers (MAJOR-4 #5)
-  let syncingScroll = false;
-  xrayLayer.addEventListener('scroll', () => {
-    if (syncingScroll) return;
-    syncingScroll = true;
-    cleanLayer.scrollTop = xrayLayer.scrollTop;
-    syncingScroll = false;
-  });
-  cleanLayer.addEventListener('scroll', () => {
-    if (syncingScroll) return;
-    syncingScroll = true;
-    xrayLayer.scrollTop = cleanLayer.scrollTop;
-    syncingScroll = false;
-  });
+  // Ratio-based rAF-locked bidirectional scroll sync (Audit A3 — prevents ping-pong jitter)
+  let syncingFrom = null;
+  const syncScrollRatio = (src, dst, id) => {
+    if (syncingFrom && syncingFrom !== id) return;
+    syncingFrom = id;
+    const maxSrc = src.scrollHeight - src.clientHeight;
+    const maxDst = dst.scrollHeight - dst.clientHeight;
+    if (maxSrc > 0 && maxDst > 0) {
+      dst.scrollTop = (src.scrollTop / maxSrc) * maxDst;
+    }
+    window.requestAnimationFrame(() => {
+      syncingFrom = null;
+    });
+  };
+  xrayLayer.addEventListener('scroll', () => syncScrollRatio(xrayLayer, cleanLayer, 'xray'), { passive: true });
+  cleanLayer.addEventListener('scroll', () => syncScrollRatio(cleanLayer, xrayLayer, 'clean'), { passive: true });
 
   const updateSplit = (nextPct) => {
     currentSplitPct = Math.max(6, Math.min(94, nextPct));
@@ -592,12 +605,13 @@ function buildXRayInspectorCard(detail, scannerMode) {
           updateSplit(((e.touches[0].clientX - rect.left) / Math.max(1, rect.width)) * 100);
         },
         keydown: (e) => {
+          const step = e.shiftKey ? 15 : 5;
           if (e.key === 'ArrowLeft') {
             e.preventDefault();
-            updateSplit(currentSplitPct - 5);
+            updateSplit(currentSplitPct - step);
           } else if (e.key === 'ArrowRight') {
             e.preventDefault();
-            updateSplit(currentSplitPct + 5);
+            updateSplit(currentSplitPct + step);
           } else if (e.key === 'Home') {
             e.preventDefault();
             updateSplit(6);
@@ -693,8 +707,10 @@ function buildXRayInspectorCard(detail, scannerMode) {
             {
               type: 'button',
               className: 'btn-secondary',
+              dataset: { flipFocus: 'front' },
               events: {
                 click: () => {
+                  pendingFlipFocusTarget = 'back';
                   store.toggleFlipCard(flipKey);
                   store.setState({}, 'quarantine');
                 },
@@ -751,9 +767,11 @@ function buildXRayInspectorCard(detail, scannerMode) {
           {
             type: 'button',
             className: 'btn-secondary',
+            dataset: { flipFocus: 'back' },
             text: 'Back to X-Ray Inspector',
             events: {
               click: () => {
+                pendingFlipFocusTarget = 'front';
                 store.toggleFlipCard(flipKey);
                 store.setState({}, 'quarantine');
               },
