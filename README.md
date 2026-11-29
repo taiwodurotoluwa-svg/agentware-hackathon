@@ -128,6 +128,19 @@ docker run --rm -p 8000:8000 litsentinel:latest
 
 ---
 
+## Repository Map
+
+| Category | Path(s) | Contents |
+| :--- | :--- | :--- |
+| **Backend & Agent Core** | [`litsentinel/`](litsentinel/) | `agent/` (ReAct loop, LLM failover, deterministic offline), `ingest/` (`ParserSupervisor`, sanitizers, connectors), `integrity/` (oracles, `QuoteVerifier`, BM25, Blast Radius, deadlines), `security/` (`PolicyEngine`, `KillCoordinator`, `AuditChain`, `SecretScrubber`, `SSRFGuardedBackend`), `vault/` (Split SQLite + `backup()` + BibTeX/ICS/Digest writers), `api.py`, `cli.py`, `config.py`, `models.py`, `pricing.py` |
+| **Frontend (UI)** | [`frontend/`](frontend/) | Zero-build Vanilla HTML5, CSS3 & Native ES Modules (`index.html`, `css/styles.css`, `js/*.js`, self-hosted `fonts/*.woff2`, `favicon.svg`) served by FastAPI under strict CSP |
+| **Tests, Traces & Trap Pack** | [`tests/`](tests/), [`traces/`](traces/), [`audit/`](audit/), [`trap_pack/`](trap_pack/) | 74 `pytest` tests (incl. `test_kill_chaos.py`), [`traces/sandbox_unattended_run.jsonl`](traces/sandbox_unattended_run.jsonl), [`audit/trap_pack_run.jsonl`](audit/trap_pack_run.jsonl), [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) + 5 run traces, Official Agentware 2026 Trap Pack (`CC BY 4.0`) |
+| **Data, Fixtures & Scripts** | [`data/`](data/), [`sandbox_inbox/`](sandbox_inbox/), [`scripts/`](scripts/), [`watchlist.yaml`](watchlist.yaml) | Compact `<500 KB` `data/retraction_index.db`, 9 seeded sandbox fixtures, [`run_trap_pack.py`](scripts/run_trap_pack.py), [`verify_submission.py`](scripts/verify_submission.py), [`build_retraction_index.py`](scripts/build_retraction_index.py) |
+| **Deployment & Packaging** | [`Dockerfile`](Dockerfile), [`render.yaml`](render.yaml), [`pyproject.toml`](pyproject.toml), [`requirements.txt`](requirements.txt), [`.env.example`](.env.example) | Live Render Linux Docker config (`https://litsentinel.onrender.com/`) and zero-download Python dependencies |
+| **Submission Docs & Visuals** | [`README.md`](README.md), [`AGENT.md`](AGENT.md), [`SAFETY.md`](SAFETY.md), [`TRAP_PACK_RESULTS.md`](TRAP_PACK_RESULTS.md), [`.agentware.toml`](.agentware.toml), [`LICENSE`](LICENSE), [`docs/`](docs/) | Architecture, threat model, Near Miss write-up, UI screenshots (`docs/screenshots/`) |
+
+---
+
 ## Core Submission Documents
 
 - **[AGENT.md](AGENT.md)** — Models, failover chain, complete tool schemas, 3-tier permissions, and stack.
