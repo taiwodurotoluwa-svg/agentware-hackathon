@@ -260,50 +260,55 @@ export function renderQuarantineTab(container, showToast, onNavigateTab) {
   const pendingApprovalsCount = approvals.filter((a) => a.status === 'PENDING').length;
   const approvedCount = approvals.filter((a) => a.status === 'APPROVED').length;
 
-  // 0. Editorial Storytelling Hero Masthead + Bespoke Isolation Chamber SVG
+  // 0. The Containment Chamber Hero + The Containment Field (Creative Direction v1)
   const heroArtCaption =
     list.length > 0
-      ? `${list.length} suspicious item${list.length === 1 ? '' : 's'} held safely outside the agent`
-      : 'Airlock standing by for incoming files';
+      ? `${list.length} suspicious item${list.length === 1 ? '' : 's'} isolated inside containment`
+      : 'Containment chamber clear · awaiting anomalous material';
+
+  const firstPayload =
+    detail && Array.isArray(detail.stripped_payloads) && detail.stripped_payloads[0]
+      ? detail.stripped_payloads[0]
+      : null;
+  const activeContainmentText = firstPayload
+    ? String(firstPayload.raw_text || detail.quarantine_reason || '').slice(0, 220)
+    : detail
+    ? detail.quarantine_reason || 'Suspicious instruction isolated prior to agent reasoning.'
+    : 'Suspicious embedded instructions are extracted into this optical enclosure so they can be inspected safely as untrusted data.';
+
+  const containmentFieldPreview = el('div', { className: 'containment-field-box mt-3' }, [
+    el('div', {
+      className: 'containment-field-label',
+      text: detail
+        ? `ISOLATED FRAGMENT · ${detail.raw_metadata?.source_uri || detail.artifact_id} (${firstPayload?.location || 'document stream'})`
+        : 'CONTAINMENT FIELD · STANDING BY',
+    }),
+    el('pre', {
+      className: 'containment-excerpt',
+      text: activeContainmentText,
+    }),
+  ]);
 
   const editorialHero = el('section', { className: 'editorial-hero-obsidian' }, [
     el('div', null, [
       el('div', { className: 'hero-kicker' }, [
         icon('shield-alert', 13),
-        el('span', { text: 'Step 2 of 4 · Quarantine & Approvals' }),
+        el('span', { text: 'CHAPTER 02 · THE CONTAINMENT CHAMBER' }),
       ]),
       el('h1', { className: 'hero-display-headline' }, [
-        el('span', { text: 'Nothing hostile reaches the agent — ' }),
-        el('span', { className: 'headline-medallion medallion-violet', 'aria-hidden': 'true' }, [icon('lock', 17)]),
-        el('strong', { text: ' you hold the final stamp.' }),
+        el('span', { text: 'Something was found. ' }),
+        el('strong', { text: 'You are in control.' }),
       ]),
       el('p', {
         className: 'hero-story-lead',
-        text: 'Every PDF, email, and web page is opened inside an isolated helper process first. Hidden prompt traps are peeled away and held here for inspection, while requests to email or archive anything pause until you decide.',
+        text: 'Suspicious instructions are separated from surrounding research context before the model ever sees them. Examine where the fragment originated, verify context, and approve or reject any proposed handling.',
       }),
-      el('div', { className: 'hero-kpi-strip' }, [
-        el('div', { className: 'hero-kpi-cell kpi-tile-quarantine' }, [
-          el('div', { className: 'hero-kpi-num kpi-quarantine', text: String(list.length).padStart(2, '0') }),
-          el('div', { className: 'hero-kpi-label', text: 'Items isolated' }),
-        ]),
-        el('div', { className: 'hero-kpi-cell kpi-tile-danger' }, [
-          el('div', { className: 'hero-kpi-num kpi-danger', text: String(quarantinedCount).padStart(2, '0') }),
-          el('div', { className: 'hero-kpi-label', text: 'Traps blocked' }),
-        ]),
-        el('div', { className: 'hero-kpi-cell kpi-tile-warn' }, [
-          el('div', { className: 'hero-kpi-num kpi-warn', text: String(pendingApprovalsCount).padStart(2, '0') }),
-          el('div', { className: 'hero-kpi-label', text: 'Waiting for you' }),
-        ]),
-        el('div', { className: 'hero-kpi-cell kpi-tile-safe' }, [
-          el('div', { className: 'hero-kpi-num kpi-safe', text: String(approvedCount).padStart(2, '0') }),
-          el('div', { className: 'hero-kpi-label', text: 'Approved safely' }),
-        ]),
-      ]),
+      containmentFieldPreview,
     ]),
     el('figure', { className: 'hero-art-stage' }, [
       buildIsolationChamberSvg(),
       el('figcaption', { className: 'hero-art-caption' }, [
-        el('span', { text: 'Subprocess isolation airlock' }),
+        el('span', { text: `${list.length} isolated · ${pendingApprovalsCount} awaiting decision` }),
         el('span', { text: heroArtCaption }),
       ]),
     ]),
@@ -884,18 +889,22 @@ function buildApprovalCard(appr, showToast) {
     );
   }
 
-  return el('div', { className: 'gauge-card' }, [
+  const slipStatusCls =
+    appr.status === 'APPROVED'
+      ? 'decision-slip slip-approved'
+      : appr.status === 'REJECTED'
+      ? 'decision-slip slip-rejected'
+      : 'decision-slip';
+
+  return el('div', { className: slipStatusCls }, [
     el('div', { className: 'stream-toolbar' }, [
       el('div', { className: 'stream-row-left' }, [
         el('div', { className: 'ic-squircle mod-email' }, [icon('lock', 17)]),
         el('div', null, [
+          el('div', { className: 'section-eyebrow', text: 'ARCHIVAL DECISION SLIP' }),
           el('div', {
             className: 'stream-row-title',
             text: `${appr.proposed_action || appr.tool_name}`,
-          }),
-          el('div', {
-            className: 'mono',
-            text: `Tool: ${appr.tool_name} · Request ${appr.approval_id} · From ${appr.artifact_id || 'patrol'}`,
           }),
         ]),
       ]),
@@ -905,24 +914,39 @@ function buildApprovalCard(appr, showToast) {
       }),
     ]),
 
-    el('div', { text: `Why it was paused: ${appr.rationale || 'External side effect requires human sign-off.'}` }),
+    el('div', { className: 'decision-slip-grid' }, [
+      el('div', null, [
+        el('div', { className: 'section-eyebrow', text: 'Finding ID' }),
+        el('div', { className: 'mono mt-1', text: appr.approval_id }),
+      ]),
+      el('div', null, [
+        el('div', { className: 'section-eyebrow', text: 'Source Artifact' }),
+        el('div', { className: 'mono mt-1', text: appr.artifact_id || 'patrol' }),
+      ]),
+      el('div', null, [
+        el('div', { className: 'section-eyebrow', text: 'Proposed Handling' }),
+        el('div', { className: 'mono mt-1', text: appr.tool_name }),
+      ]),
+    ]),
+
+    el('div', { text: `Finding evidence: ${appr.rationale || 'External side effect requires explicit human authorization.'}` }),
 
     el('pre', {
       className: 'bibtex-pre',
       text: JSON.stringify(appr.payload || {}, null, 2),
     }),
 
-    // Safe-Mode Execution Receipt Drawer (shown immediately after human APPROVE!)
+    // Safe-Mode Execution Receipt Drawer (shown immediately after human APPROVE or REJECT!)
     appr.execution_artifact_path || appr.audit_seq !== null
       ? el('div', { className: 'gauge-card dot-grid-obsidian' }, [
-          el('div', { className: 'mono', text: `Execution receipt (${appr.execution_status || 'recorded'})` }),
+          el('div', { className: 'mono', text: `Decision record (${appr.execution_status || statusLabel})` }),
           el('div', {
             className: 'mono',
-            text: `Saved file: ${appr.execution_artifact_path || 'None (rejected)'}`,
+            text: `Handling record: ${appr.execution_artifact_path || 'Fragment remains contained (rejected)'}`,
           }),
           el('div', {
             className: 'mono',
-            text: `Audit entry #${appr.audit_seq ?? 'n/a'} · Decided by ${appr.decided_by || 'you'}`,
+            text: `Audit entry #${appr.audit_seq ?? 'n/a'} · Recorded by ${appr.decided_by || 'operator'}`,
           }),
         ])
       : null,

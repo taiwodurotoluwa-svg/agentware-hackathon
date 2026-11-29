@@ -209,55 +209,47 @@ export function renderVaultTab(container, showToast, onNavigateTab) {
   const contradictionsCount = (ov.contradictions || []).length;
   const deadlinesCount = (ov.deadlines || []).length;
 
-  // 0. Editorial Storytelling Hero Masthead + Bespoke Citation Lineage SVG
+  // 0. Chapter 03 — The Living Vault ("The Evidence Archive" on Warm Paper #F4F0E7 + Vault Green #173D32)
   const artCaption =
     papersCount > 0
-      ? `${papersCount} paper${papersCount === 1 ? '' : 's'} indexed · ${alertsCount} citation alert${alertsCount === 1 ? '' : 's'}`
-      : 'Ready to index verified research';
+      ? `${papersCount} paper specimen${papersCount === 1 ? '' : 's'} · ${alertsCount} retracted cite${alertsCount === 1 ? '' : 's'}`
+      : 'Archive awaiting verified research';
 
-  const editorialHero = el('section', { className: 'editorial-hero-magazine' }, [
-    el('div', { className: 'magazine-top-grid' }, [
-      el('div', null, [
-        el('div', { className: 'hero-kicker' }, [
-          icon('book-open', 13),
-          el('span', { text: 'Step 3 of 4 · Living Vault' }),
-        ]),
-        el('h1', { className: 'hero-display-headline' }, [
-          el('span', { text: 'Your research library, ' }),
-          el('span', { className: 'headline-medallion medallion-emerald', 'aria-hidden': 'true' }, [icon('book-open', 17)]),
-          el('strong', { text: ' checked and ready ' }),
-          el('span', { className: 'headline-medallion medallion-amber', 'aria-hidden': 'true' }, [icon('calendar', 17)]),
-          el('strong', { text: ' for the morning.' }),
-        ]),
-        el('p', {
-          className: 'hero-story-lead',
-          text: 'Papers that pass inspection are stored here with verified verbatim quotes, clean BibTeX entries, and conference deadlines. Whenever a cited study is retracted, LitSentinel traces every affected paper and claim automatically.',
-        }),
+  const editorialHero = el('section', { className: 'vault-archive-banner' }, [
+    el('div', null, [
+      el('div', { className: 'vault-archive-kicker', text: 'CHAPTER 03 · THE LIVING VAULT' }),
+      el('h1', { className: 'unseen-headline' }, [
+        el('span', { text: 'Knowledge, with its ' }),
+        el('em', { text: 'evidence intact.' }),
       ]),
-      el('figure', { className: 'hero-art-stage' }, [
-        buildCitationLineageSvg(),
-        el('figcaption', { className: 'hero-art-caption' }, [
-          el('span', { text: 'Citation lineage & morning exports' }),
-          el('span', { text: artCaption }),
+      el('p', {
+        className: 'hero-story-lead',
+        text: 'Verified papers settle here as curated archival specimens alongside their citation lineage, contradictions, clean BibTeX references, and conference deadlines.',
+      }),
+      el('div', { className: 'hero-kpi-strip' }, [
+        el('div', { className: 'hero-kpi-cell kpi-tile-safe' }, [
+          el('div', { className: 'hero-kpi-num kpi-safe', text: String(papersCount).padStart(2, '0') }),
+          el('div', { className: 'hero-kpi-label', text: 'Specimens' }),
+        ]),
+        el('div', { className: 'hero-kpi-cell kpi-tile-danger' }, [
+          el('div', { className: 'hero-kpi-num kpi-danger', text: String(alertsCount).padStart(2, '0') }),
+          el('div', { className: 'hero-kpi-label', text: 'Retracted' }),
+        ]),
+        el('div', { className: 'hero-kpi-cell kpi-tile-warn' }, [
+          el('div', { className: 'hero-kpi-num kpi-warn', text: String(contradictionsCount).padStart(2, '0') }),
+          el('div', { className: 'hero-kpi-label', text: 'Conflicts' }),
+        ]),
+        el('div', { className: 'hero-kpi-cell kpi-tile-cobalt' }, [
+          el('div', { className: 'hero-kpi-num kpi-cobalt', text: String(deadlinesCount).padStart(2, '0') }),
+          el('div', { className: 'hero-kpi-label', text: 'Deadlines' }),
         ]),
       ]),
     ]),
-    el('div', { className: 'hero-kpi-strip' }, [
-      el('div', { className: 'hero-kpi-cell kpi-tile-safe' }, [
-        el('div', { className: 'hero-kpi-num kpi-safe', text: String(papersCount).padStart(2, '0') }),
-        el('div', { className: 'hero-kpi-label', text: 'Papers saved' }),
-      ]),
-      el('div', { className: 'hero-kpi-cell kpi-tile-danger' }, [
-        el('div', { className: 'hero-kpi-num kpi-danger', text: String(alertsCount).padStart(2, '0') }),
-        el('div', { className: 'hero-kpi-label', text: 'Retracted cites' }),
-      ]),
-      el('div', { className: 'hero-kpi-cell kpi-tile-warn' }, [
-        el('div', { className: 'hero-kpi-num kpi-warn', text: String(contradictionsCount).padStart(2, '0') }),
-        el('div', { className: 'hero-kpi-label', text: 'Contradictions' }),
-      ]),
-      el('div', { className: 'hero-kpi-cell kpi-tile-cobalt' }, [
-        el('div', { className: 'hero-kpi-num kpi-cobalt', text: String(deadlinesCount).padStart(2, '0') }),
-        el('div', { className: 'hero-kpi-label', text: 'Deadlines tracked' }),
+    el('figure', { className: 'hero-art-stage' }, [
+      buildCitationLineageSvg(),
+      el('figcaption', { className: 'hero-art-caption' }, [
+        el('span', { text: 'THE EVIDENCE ATLAS · CITATION LINEAGE' }),
+        el('span', { text: artCaption }),
       ]),
     ]),
   ]);
@@ -602,26 +594,27 @@ function buildIntegrityRadarView(ov) {
     ])
   );
 
-  // C. Ingested Vault Papers Ledger
+  // C. Paper Specimens Ledger (Quiet green verified edge vs Retracted editorial stamp)
   const paperRows = papers.length
     ? papers.map((p) => {
         const hasZombie = Number(p.zombie_citations_count || 0) > 0;
         const isRetracted = p.retraction_status === 'RETRACTED' || p.retraction_status === 'EXPRESSION_OF_CONCERN';
-        const stickerCls = isRetracted || hasZombie ? 'sticker-danger' : 'sticker-safe';
-        const statusText = hasZombie
-          ? `Cites retracted (${p.zombie_citations_count})`
-          : isRetracted
-          ? 'Retracted'
-          : 'Verified clean';
+        const specimenCls = isRetracted || hasZombie ? 'paper-specimen specimen-retracted' : 'paper-specimen';
 
-        return el('div', { className: isRetracted || hasZombie ? 'gauge-card contagion-spotlight-card' : 'gauge-card' }, [
+        const statusBadge = isRetracted
+          ? el('span', { className: 'retracted-stamp', text: 'RETRACTED' })
+          : hasZombie
+          ? el('span', { className: 'retracted-stamp', text: `CITES RETRACTED (${p.zombie_citations_count})` })
+          : el('span', { className: 'sticker-tag sticker-safe', text: 'Evidence verified' });
+
+        return el('article', { className: specimenCls }, [
           el('div', { className: 'stream-toolbar' }, [
             el('div', null, [
-              el('div', { className: 'mono', text: `${p.citekey} · ${p.year || ''} · ${p.venue || 'Preprint'}` }),
-              el('div', { className: 'stream-row-title', text: p.title }),
+              el('div', { className: 'mono', text: `SPECIMEN · ${p.citekey} · ${p.year || ''} · ${p.venue || 'Preprint'}` }),
+              el('div', { className: 'stream-row-title mt-1', text: p.title }),
               el('div', { className: 'mono', text: `Authors: ${(p.authors || []).join(', ')}` }),
             ]),
-            el('span', { className: `sticker-tag ${stickerCls}`, text: statusText }),
+            statusBadge,
           ]),
           el('div', { className: 'subbar-left' }, [
             p.doi
@@ -630,13 +623,13 @@ function buildIntegrityRadarView(ov) {
             p.arxiv_id
               ? safeLink(`https://arxiv.org/abs/${encodeURIComponent(String(p.arxiv_id).trim())}`, `arXiv:${p.arxiv_id}`)
               : null,
-            el('span', { className: 'mono', text: `Note: ${p.markdown_path || ''}` }),
+            el('span', { className: 'mono', text: `Archival note: ${p.markdown_path || ''}` }),
           ]),
         ]);
       })
     : [
-        el('div', { className: 'gauge-card' }, [
-          el('div', { className: 'mono', text: 'No papers saved yet. Run a patrol to populate your vault.' }),
+        el('div', { className: 'paper-specimen' }, [
+          el('div', { className: 'mono', text: 'No paper specimens archived yet. Run an inspection to populate the archive.' }),
         ]),
       ];
 
@@ -644,8 +637,11 @@ function buildIntegrityRadarView(ov) {
     el('div', { className: 'bento-card' }, [
       el('div', { className: 'stream-toolbar' }, [
         el('div', null, [
-          el('h2', { className: 'editorial-h2', text: `Saved papers (${papers.length})` }),
-          el('p', { className: 'mono', text: 'Each paper is cross-checked against Crossref, Retraction Watch, and arXiv.' }),
+          el('h2', { className: 'editorial-h2', text: `Paper specimens (${papers.length})` }),
+          el('p', {
+            className: 'mono',
+            text: 'Every specimen keeps its full citation lineage intact — retracted sources remain discoverable with an unmistakable archival stamp.',
+          }),
         ]),
       ]),
       el('div', { className: 'gauges-grid' }, paperRows),

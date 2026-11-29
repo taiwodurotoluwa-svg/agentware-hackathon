@@ -69,6 +69,17 @@
   --signal-quarantine-ink: #5B21B6;
   --signal-quarantine-wash: #F5F3FF;
 
+  /* Chapter 03 — The Evidence Archive Palette (Creative Direction v1) */
+  --archive-paper: #F4F0E7;
+  --archive-paper-card: #FAF8F3;
+  --vault-green: #173D32;
+  --vault-green-ink: #115E59;
+  --evidence-tint: #D8E5D9;
+
+  /* Dynamic Lens Parallax Defaults */
+  --lens-x: 0px;
+  --lens-y: 0px;
+
   /* Crisp Hairlines on Pure White */
   --border-hairline: rgba(17, 18, 21, 0.09);
   --border-strong: rgba(17, 18, 21, 0.18);
@@ -128,6 +139,13 @@
   --signal-quarantine: #C084FC;
   --signal-quarantine-ink: #E9D5FF;
   --signal-quarantine-wash: rgba(192, 132, 252, 0.16);
+
+  /* Chapter 03 — Darkroom Archive Adaptation */
+  --archive-paper: #161815;
+  --archive-paper-card: #1D201B;
+  --vault-green: #34D399;
+  --vault-green-ink: #6EE7B7;
+  --evidence-tint: rgba(52, 211, 153, 0.14);
 
   --border-hairline: rgba(242, 239, 233, 0.12);
   --border-strong: rgba(242, 239, 233, 0.24);
@@ -194,9 +212,9 @@ body {
 }
 
 .command-dock {
-  max-width: 1360px;
+  max-width: 1320px;
   margin: 0 auto;
-  height: 60px;
+  height: 72px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2241,6 +2259,505 @@ body {
   .pipeline-rail-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
+}
+
+/* ==========================================================================
+   8. CREATIVE DIRECTION V1 — "THE UNSEEN LAYER" & THE SENTINEL LENS
+   ========================================================================== */
+
+/* Opening Asymmetrical Editorial Hero (44% Editorial / 56% Sentinel Lens Stage) */
+.unseen-hero {
+  display: grid;
+  grid-template-columns: 44fr 56fr;
+  gap: 44px;
+  align-items: center;
+  padding: 22px 0 42px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.unseen-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--signal-quarantine-ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.unseen-eyebrow::before {
+  content: '';
+  width: 22px;
+  height: 1.5px;
+  background: var(--signal-quarantine-ink);
+}
+
+.unseen-headline {
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-weight: 500;
+  font-size: clamp(2.4rem, 4.1vw, 4.15rem);
+  line-height: 1.04;
+  letter-spacing: -0.028em;
+  color: var(--ink-primary);
+  margin: 18px 0 18px;
+}
+
+.unseen-headline em {
+  font-style: italic;
+  color: var(--ink-muted-display);
+}
+
+.unseen-lead {
+  font-size: 15.5px;
+  line-height: 1.65;
+  color: var(--ink-secondary);
+  max-width: 44ch;
+  margin: 0 0 28px;
+}
+
+.unseen-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.unseen-meta-footnote {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  padding-top: 16px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.unseen-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--signal-safe);
+  display: inline-block;
+}
+
+/* Signature Visual Instrument — The 7-Layer Sentinel Lens Stage */
+.sentinel-lens-stage {
+  position: relative;
+  border-radius: 20px;
+  background:
+    radial-gradient(480px 300px at 74% 36%, rgba(91, 33, 182, 0.22), transparent 66%),
+    radial-gradient(420px 260px at 26% 72%, rgba(17, 94, 89, 0.2), transparent 64%),
+    #0E1015;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 22px 22px 18px;
+  color: #F8FAFC;
+  box-shadow: 0 28px 64px -26px rgba(17, 18, 21, 0.48);
+  cursor: pointer;
+  overflow: hidden;
+  outline-offset: 4px;
+}
+
+.sentinel-lens-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+/* Optical parallax layers driven via CSSOM --lens-x / --lens-y */
+.sentinel-manuscript-group {
+  transform: translate(calc(var(--lens-x, 0px) * -0.35), calc(var(--lens-y, 0px) * -0.35));
+  transition: transform 0.35s var(--ease-out);
+}
+
+.sentinel-lens-optics {
+  transform: translate(var(--lens-x, 0px), var(--lens-y, 0px));
+  transition: transform 0.35s var(--ease-out);
+}
+
+/* Controlled 6-phase opening & interactive rescan choreography (settles calmly!) */
+.sentinel-lens-stage[data-scan="scanning"] .sentinel-manuscript-group {
+  animation: lensManuscriptIn 0.7s var(--ease-out) both;
+}
+
+.sentinel-lens-stage[data-scan="scanning"] .sentinel-lens-optics {
+  animation: lensFormIn 0.9s 0.2s var(--ease-out) both;
+}
+
+.sentinel-scan-beam {
+  opacity: 0;
+  transform: translateX(-180px);
+}
+
+.sentinel-lens-stage[data-scan="scanning"] .sentinel-scan-beam {
+  animation: sentinelBeamSweep 1.4s 0.55s var(--ease-out) forwards;
+}
+
+.sentinel-hidden-fragment {
+  opacity: 0.14;
+  transition: opacity 0.55s var(--ease-out);
+}
+
+.sentinel-lens-stage[data-scan="scanning"] .sentinel-hidden-fragment,
+.sentinel-lens-stage[data-scan="complete"] .sentinel-hidden-fragment {
+  opacity: 1;
+}
+
+.sentinel-evidence-path {
+  stroke-dasharray: 240;
+  stroke-dashoffset: 240;
+  transition: stroke-dashoffset 0.85s var(--ease-out);
+}
+
+.sentinel-lens-stage[data-scan="complete"] .sentinel-evidence-path {
+  stroke-dashoffset: 0;
+}
+
+.sentinel-lens-stage[data-scan="scanning"] .sentinel-evidence-path {
+  animation: drawEvidenceLine 0.8s 1.35s var(--ease-out) forwards;
+}
+
+@keyframes lensManuscriptIn {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes lensFormIn {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes sentinelBeamSweep {
+  0% { opacity: 0; transform: translateX(-190px); }
+  12% { opacity: 0.95; }
+  85% { opacity: 0.92; }
+  100% { opacity: 0; transform: translateX(210px); }
+}
+
+@keyframes drawEvidenceLine {
+  to { stroke-dashoffset: 0; }
+}
+
+.sentinel-lens-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #CBD5E1;
+}
+
+.sentinel-scan-btn {
+  appearance: none;
+  border: 1px solid rgba(196, 181, 253, 0.35);
+  background: rgba(91, 33, 182, 0.24);
+  color: #E9D5FF;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 5px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 0.2s, border-color 0.2s;
+}
+
+.sentinel-scan-btn:hover {
+  background: rgba(91, 33, 182, 0.42);
+  border-color: #C4B5FD;
+}
+
+/* Chapter 01 — Specimen Intake Surface + Forensic Sequence + Circular Lab Instruments */
+.observatory-grid {
+  display: grid;
+  grid-template-columns: 5fr 7fr;
+  gap: 24px;
+  align-items: stretch;
+}
+
+.specimen-intake-surface {
+  border: 1px dashed var(--border-strong);
+  border-radius: 14px;
+  background: var(--bg-subtle);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 16px;
+  cursor: pointer;
+  position: relative;
+  transition: border-color 0.25s, background 0.25s, transform 0.25s var(--ease-out);
+}
+
+.specimen-intake-surface:hover,
+.specimen-intake-surface.is-dragover {
+  border-color: var(--signal-quarantine);
+  background: var(--signal-quarantine-wash);
+}
+
+.specimen-intake-surface.is-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.specimen-doc-outline {
+  width: 58px;
+  min-width: 58px;
+  height: 74px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 9px;
+  box-shadow: 0 8px 20px -12px rgba(17, 18, 21, 0.2);
+}
+
+.specimen-doc-line {
+  height: 2px;
+  background: var(--border-strong);
+  border-radius: 2px;
+}
+
+.specimen-doc-line.short { width: 65%; }
+
+/* Circular Laboratory Condition Instruments (Zone C) */
+.lab-instruments-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.lab-instrument {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.lab-ring-svg {
+  width: 42px;
+  height: 42px;
+  flex-shrink: 0;
+  transform: rotate(-90deg);
+}
+
+.lab-ring-track {
+  fill: none;
+  stroke: var(--border-hairline);
+  stroke-width: 3;
+}
+
+.lab-ring-fill {
+  fill: none;
+  stroke: var(--ink-primary);
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 100.53;
+  stroke-dashoffset: calc(100.53 * (1 - var(--ring-ratio, 0)));
+  transition: stroke-dashoffset 0.45s var(--ease-out);
+}
+
+.lab-ring-fill.ring-safe { stroke: var(--signal-safe); }
+.lab-ring-fill.ring-warn { stroke: var(--signal-warn); }
+.lab-ring-fill.ring-quarantine { stroke: var(--signal-quarantine); }
+
+.lab-inst-label {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ink-muted);
+}
+
+.lab-inst-val {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--ink-primary);
+  margin-top: 2px;
+}
+
+/* Chapter 02 — The Containment Chamber & Archival Decision Slip */
+.containment-field-box {
+  position: relative;
+  border-radius: 14px;
+  padding: 20px 22px;
+  background:
+    radial-gradient(360px 180px at 85% 20%, rgba(153, 27, 27, 0.22), transparent 68%),
+    rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(196, 181, 253, 0.34);
+  box-shadow: inset 0 0 0 3px rgba(17, 18, 21, 0.85), inset 0 0 0 4px rgba(248, 113, 113, 0.28);
+}
+
+.containment-field-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #FCA5A5;
+  margin-bottom: 8px;
+}
+
+.containment-excerpt {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #F3E8FF;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.decision-slip {
+  border-radius: 14px;
+  background: var(--archive-paper-card);
+  border: 1px solid var(--border-strong);
+  border-left: 4px solid var(--signal-warn);
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.decision-slip.slip-approved { border-left-color: var(--signal-safe); }
+.decision-slip.slip-rejected { border-left-color: var(--signal-danger); }
+
+.decision-slip-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border-hairline);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+/* Chapter 03 — The Living Vault (Evidence Archive Paper + Vault Green + Paper Specimens) */
+.vault-archive-banner {
+  border-radius: 20px;
+  background: var(--archive-paper);
+  border: 1px solid rgba(23, 61, 50, 0.16);
+  padding: 30px 32px;
+  display: grid;
+  grid-template-columns: 5fr 7fr;
+  gap: 32px;
+  align-items: center;
+}
+
+.vault-archive-kicker {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--vault-green);
+}
+
+.vault-archive-banner .unseen-headline {
+  font-size: clamp(2rem, 3.2vw, 3.1rem);
+  color: var(--ink-primary);
+}
+
+.evidence-atlas-card {
+  border-radius: 16px;
+  background: var(--archive-paper-card);
+  border: 1px solid rgba(23, 61, 50, 0.16);
+  padding: 18px 20px;
+}
+
+.paper-specimen {
+  position: relative;
+  border-radius: 12px;
+  background: var(--archive-paper-card);
+  border: 1px solid var(--border-hairline);
+  border-left: 4px solid var(--vault-green);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.paper-specimen.specimen-retracted {
+  border-left-color: var(--signal-danger);
+}
+
+.retracted-stamp {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--signal-danger-ink);
+  border: 1.5px solid var(--signal-danger);
+  background: var(--signal-danger-wash);
+  padding: 3px 9px;
+  border-radius: 4px;
+  transform: rotate(-1.5deg);
+}
+
+/* Chapter 04 — The Integrity Room & Formal Inspection Complete Panel */
+.inspection-complete-panel {
+  border-radius: 18px;
+  background: var(--archive-paper);
+  border: 1px solid var(--border-strong);
+  padding: 26px 30px;
+  display: grid;
+  grid-template-columns: 7fr 5fr;
+  gap: 24px;
+  align-items: center;
+}
+
+.integrity-instrument-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 1120px) {
+  .unseen-hero,
+  .observatory-grid,
+  .vault-archive-banner,
+  .inspection-complete-panel {
+    grid-template-columns: 1fr;
+  }
+  .lab-instruments-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .decision-slip-grid,
+  .integrity-instrument-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Reduced-Motion Static Final State for Sentinel Lens (Non-Negotiable Design Rule) */
+@media (prefers-reduced-motion: reduce) {
+  .sentinel-scan-beam { display: none; }
+  .sentinel-hidden-fragment { opacity: 1 !important; }
+  .sentinel-evidence-path { stroke-dashoffset: 0 !important; }
+  .sentinel-manuscript-group,
+  .sentinel-lens-optics { transform: none !important; }
 }
 
 /* Universal Reduced-Motion Guard */

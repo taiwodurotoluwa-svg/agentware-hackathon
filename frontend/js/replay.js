@@ -400,25 +400,24 @@ function ensureReplayMounted(container, showToast, onNavigateTab) {
     el('div', null, [
       el('div', { className: 'hero-kicker' }, [
         icon('shield-check', 13),
-        el('span', { text: 'Step 4 of 4 · Audit Replay' }),
+        el('span', { text: 'CHAPTER 04 · THE INTEGRITY ROOM' }),
       ]),
       el('h1', { className: 'hero-display-headline' }, [
-        el('span', { text: 'Every decision, ' }),
-        el('span', { className: 'headline-medallion medallion-emerald', 'aria-hidden': 'true' }, [icon('shield-check', 17)]),
-        el('strong', { text: ' sealed and replayable.' }),
+        el('span', { text: 'Nothing important happens ' }),
+        el('strong', { text: 'without a trace.' }),
       ]),
       el('p', {
         className: 'hero-story-lead',
-        text: 'LitSentinel chains every action to the previous one using SHA-256 hashes. Drag the timeline slider to rewind the entire patrol step by step, or run a safe read-only tamper test to see how a single changed byte breaks every downstream link.',
+        text: 'Reconstruct the exact sequence of recorded events, inspect any decision slip, and verify mathematically that no entry in the audit chain has been altered.',
       }),
       el('div', { className: 'hero-kpi-strip' }, [
         el('div', { className: 'hero-kpi-cell kpi-tile-cobalt' }, [
           rRefs.heroKpiRuns,
-          el('div', { className: 'hero-kpi-label', text: 'Recorded runs' }),
+          el('div', { className: 'hero-kpi-label', text: 'Inspections' }),
         ]),
         el('div', { className: 'hero-kpi-cell kpi-tile-warn' }, [
           rRefs.heroKpiSteps,
-          el('div', { className: 'hero-kpi-label', text: 'Steps in run' }),
+          el('div', { className: 'hero-kpi-label', text: 'Event hashes' }),
         ]),
         el('div', { className: 'hero-kpi-cell kpi-tile-safe' }, [
           rRefs.heroKpiIntegrity,
@@ -426,14 +425,14 @@ function ensureReplayMounted(container, showToast, onNavigateTab) {
         ]),
         el('div', { className: 'hero-kpi-cell kpi-tile-quarantine' }, [
           rRefs.heroKpiCurrent,
-          el('div', { className: 'hero-kpi-label', text: 'Selected step' }),
+          el('div', { className: 'hero-kpi-label', text: 'Selected event' }),
         ]),
       ]),
     ]),
     el('figure', { className: 'hero-art-stage' }, [
       buildHashChainSealSvg(),
       el('figcaption', { className: 'hero-art-caption' }, [
-        el('span', { text: 'SHA-256 chain of custody' }),
+        el('span', { text: 'THE INTEGRITY CHAIN · SHA-256' }),
         rRefs.heroArtCaption,
       ]),
     ]),
@@ -628,31 +627,57 @@ function ensureReplayMounted(container, showToast, onNavigateTab) {
     ])
   );
 
-  // 4. Chapter 4 -> Chapter 1 Closing Visual Bridge
-  const closingBridge = el('div', { className: 'chapter-bridge' }, [
-    el('div', { className: 'chapter-bridge-copy' }, [
-      el('span', { className: 'chapter-bridge-step', text: 'Full circle · Back to Step 1' }),
-      el('span', {
-        className: 'chapter-bridge-title',
-        text: 'Return to Mission Control to drop in your own test file or launch another overnight patrol.',
+  // 4. Inspection Complete Convergence Panel + Export Report & Return to Observatory
+  const inspectionCompletePanel = el('section', { className: 'inspection-complete-panel' }, [
+    el('div', null, [
+      el('div', { className: 'section-eyebrow', text: 'LITSENTINEL · INSPECTION COMPLETE' }),
+      el('h2', { className: 'editorial-h2 mt-1', text: 'The evidence has been examined.' }),
+      el('p', {
+        className: 'hero-story-lead mt-1',
+        text: 'Review verified claims in your Living Vault, export the formal research-integrity digest, or return to the Observatory to inspect another manuscript.',
       }),
+      el('div', { className: 'subbar-left mt-3' }, [
+        el(
+          'a',
+          {
+            href: '/api/v1/vault/export/digest',
+            className: 'btn-secondary',
+            download: 'morning_digest.md',
+          },
+          [icon('download', 13), el('span', { text: 'Export inspection report (.md)' })]
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn-pill',
+            events: { click: () => navigateTabCallback && navigateTabCallback('mission') },
+          },
+          [el('span', { text: 'Return to Observatory' }), icon('arrow-right', 13)]
+        ),
+      ]),
     ]),
-    el(
-      'button',
-      {
-        type: 'button',
-        className: 'btn-pill',
-        events: { click: () => navigateTabCallback && navigateTabCallback('mission') },
-      },
-      [el('span', { text: 'Back to Mission Control' }), icon('arrow-right', 13)]
-    ),
+    el('div', { className: 'integrity-instrument-grid' }, [
+      el('div', { className: 'gauge-card' }, [
+        el('div', { className: 'section-eyebrow', text: 'Chapters' }),
+        el('div', { className: 'stream-row-title mt-1', text: '01 → 04 Converged' }),
+      ]),
+      el('div', { className: 'gauge-card' }, [
+        el('div', { className: 'section-eyebrow', text: 'Audit format' }),
+        el('div', { className: 'stream-row-title mt-1', text: 'SHA-256 JSONL' }),
+      ]),
+      el('div', { className: 'gauge-card' }, [
+        el('div', { className: 'section-eyebrow', text: 'Exports' }),
+        el('div', { className: 'stream-row-title mt-1', text: '.md · .bib · .ics' }),
+      ]),
+    ]),
   ]);
 
   container.appendChild(editorialHero);
   container.appendChild(controlsBar);
   container.appendChild(scrubberCard);
   container.appendChild(chainCard);
-  container.appendChild(closingBridge);
+  container.appendChild(inspectionCompletePanel);
   rRefs.mounted = true;
 }
 
