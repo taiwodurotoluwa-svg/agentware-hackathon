@@ -868,6 +868,8 @@ export function patchMissionTelemetry(state) {
 
     if (state.runStatus === 'KILLED' || activeStage === 'KILLED') {
       node.dataset.state = i <= Math.max(0, activeIdx) ? 'killed' : 'idle';
+    } else if (activeStage === 'QUARANTINE') {
+      node.dataset.state = i === 0 ? 'done' : i === 1 ? 'quarantined' : 'idle';
     } else if (state.runStatus === 'COMPLETED') {
       node.dataset.state = 'done';
     } else if (stKey === activeStage) {
@@ -881,7 +883,13 @@ export function patchMissionTelemetry(state) {
 
   if (refs.pipelineSubtext) {
     const stageMeta = PIPELINE_STAGES.find((s) => s.key === activeStage);
-    const stageDisplay = stageMeta ? stageMeta.label : activeStage === 'IDLE' ? 'Idle' : activeStage;
+    const stageDisplay = stageMeta
+      ? stageMeta.label
+      : activeStage === 'QUARANTINE'
+      ? 'Quarantined'
+      : activeStage === 'IDLE'
+      ? 'Idle'
+      : activeStage;
     refs.pipelineSubtext.textContent = `${stageDisplay} · ${state.stageLabel || state.runStatus}`;
   }
 

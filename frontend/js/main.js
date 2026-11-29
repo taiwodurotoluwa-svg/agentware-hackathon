@@ -67,7 +67,10 @@ export function switchTab(tabId) {
     stopAutoPlay();
   }
   store.setState({ activeTab: tabId }, 'tab');
-  window.scrollTo({ top: 0, behavior: 'smooth' });
+  const reducedMotion = Boolean(
+    window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+  window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
 
   const tabs = ['mission', 'quarantine', 'vault', 'replay'];
   for (const id of tabs) {
@@ -173,6 +176,7 @@ async function handleStartPatrol() {
   const st = store.getState();
   if (st.runStatus === 'RUNNING') return;
 
+  const prevRunStatus = st.runStatus;
   try {
     if (st.health.kill_latched) {
       await api.resetKillLatch();
@@ -181,18 +185,6 @@ async function handleStartPatrol() {
         'telemetry'
       );
     }
-    store.resetLiveAuditStream();
-    rebuildStreamDOM();
-    store.setState(
-      {
-        tombstone: null,
-        runStatus: 'RUNNING',
-        currentStage: 'POLL',
-        stageLabel: 'Initializing overnight patrol',
-        health: { ...store.getState().health, kill_latched: false },
-      },
-      ['telemetry', 'tombstone']
-    );
 
     const res = await api.startPatrol({
       mode: st.selectedMode,
@@ -200,14 +192,19 @@ async function handleStartPatrol() {
       fresh: st.freshOnStart,
     });
     if (res && res.run_id) {
+      store.resetLiveAuditStream();
+      rebuildStreamDOM();
       store.setState(
         {
+          tombstone: null,
           runId: res.run_id,
           runStatus: 'RUNNING',
+          currentStage: 'POLL',
+          stageLabel: 'Initializing overnight patrol',
           replayRunId: res.run_id,
           health: { ...store.getState().health, active_run_id: res.run_id, kill_latched: false },
         },
-        'telemetry'
+        ['telemetry', 'tombstone']
       );
       connectRunStream(res.run_id, -1);
       showToast(`Started ${st.selectedMode} patrol (${res.run_id})`);
@@ -236,7 +233,7 @@ async function handleStartPatrol() {
       showToast('Kill Switch is latched externally — click Unlock & Run to clear');
       return;
     }
-    store.setState({ runStatus: 'IDLE', currentStage: 'IDLE' }, 'telemetry');
+    store.setState({ runStatus: prevRunStatus === 'RUNNING' ? 'IDLE' : prevRunStatus }, 'telemetry');
     showToast(`Could not start patrol: ${err.message}`);
   }
 }

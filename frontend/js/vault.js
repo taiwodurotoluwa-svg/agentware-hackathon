@@ -482,9 +482,16 @@ function buildIntegrityRadarView(ov) {
     ])
   );
 
-  // B. Silky CSS Grid Smooth-Accordion Contradiction Sub-Cards (`inert` on collapsed panels!)
+      // B. Silky CSS Grid Smooth-Accordion Relation Sub-Cards (`inert` on collapsed panels!)
   const contradictionNodes = contradictions.length
     ? contradictions.map((c) => {
+        const relType = String(c.relation_type || 'CONTRADICTS').toUpperCase();
+        const relMeta =
+          relType === 'CONFIRMS'
+            ? { stickerCls: 'sticker-safe', badge: 'Confirms', verb: 'confirms' }
+            : relType === 'SUPERSEDES'
+            ? { stickerCls: 'sticker-cobalt', badge: 'Supersedes', verb: 'supersedes' }
+            : { stickerCls: 'sticker-warn', badge: 'Contradiction', verb: 'conflicts with' };
         const accId = `contradiction-${c.relation_id}`;
         const isOpen = store.openAccordions.has(accId);
 
@@ -551,11 +558,11 @@ function buildIntegrityRadarView(ov) {
           },
           [
             el('div', { className: 'stream-row-left' }, [
-              el('span', { className: 'sticker-tag sticker-warn', text: 'Contradiction' }),
+              el('span', { className: `sticker-tag ${relMeta.stickerCls}`, text: relMeta.badge }),
               el('div', null, [
                 el('div', {
                   className: 'stream-row-title',
-                  text: `${c.new_citekey} conflicts with ${c.existing_citekey}`,
+                  text: `${c.new_citekey} ${relMeta.verb} ${c.existing_citekey}`,
                 }),
                 el('div', {
                   className: 'stream-row-summary',
@@ -606,15 +613,30 @@ function buildIntegrityRadarView(ov) {
   const paperRows = papers.length
     ? papers.map((p) => {
         const hasZombie = Number(p.zombie_citations_count || 0) > 0;
-        const isRetracted = p.retraction_status === 'RETRACTED' || p.retraction_status === 'EXPRESSION_OF_CONCERN';
-        const stickerCls = isRetracted || hasZombie ? 'sticker-danger' : 'sticker-safe';
-        const statusText = hasZombie
-          ? `Cites retracted (${p.zombie_citations_count})`
-          : isRetracted
-          ? 'Retracted'
-          : 'Verified clean';
+        const rStatus = String(p.retraction_status || 'UNKNOWN').toUpperCase();
+        const isSevere = hasZombie || rStatus === 'RETRACTED' || rStatus === 'EXPRESSION_OF_CONCERN';
 
-        return el('div', { className: isRetracted || hasZombie ? 'gauge-card contagion-spotlight-card' : 'gauge-card' }, [
+        let stickerCls = 'sticker-cobalt';
+        let statusText =
+          p.verification_confidence === 'unverified' ? 'Unverified (offline)' : 'No local retraction match';
+        if (hasZombie) {
+          stickerCls = 'sticker-danger';
+          statusText = `Cites retracted (${p.zombie_citations_count})`;
+        } else if (rStatus === 'RETRACTED') {
+          stickerCls = 'sticker-danger';
+          statusText = 'Retracted';
+        } else if (rStatus === 'EXPRESSION_OF_CONCERN') {
+          stickerCls = 'sticker-warn';
+          statusText = 'Expression of concern';
+        } else if (rStatus === 'CORRECTION') {
+          stickerCls = 'sticker-warn';
+          statusText = 'Correction issued';
+        } else if (rStatus === 'CLEAN') {
+          stickerCls = 'sticker-safe';
+          statusText = 'Verified clean';
+        }
+
+        return el('div', { className: isSevere ? 'gauge-card contagion-spotlight-card' : 'gauge-card' }, [
           el('div', { className: 'stream-toolbar' }, [
             el('div', null, [
               el('div', { className: 'mono', text: `${p.citekey} · ${p.year || ''} · ${p.venue || 'Preprint'}` }),
@@ -741,7 +763,12 @@ function buildDeadlinesView(deadlines) {
           : isAnomalous
           ? 'Unusual date'
           : 'Confirmed';
-        const conflicts = Array.isArray(dl.conflict_details) ? dl.conflict_details : [];
+        const rawConflicts = Array.isArray(dl.conflict_details) ? dl.conflict_details : [];
+        const conflicts = rawConflicts.filter((cf) => {
+          const cfIso = cf.conflicting_deadline_iso || cf.deadline_iso;
+          const cfArt = cf.conflicting_artifact_id || cf.source_artifact_id;
+          return !(cfIso === dl.deadline_iso && (!cfArt || cfArt === dl.source_artifact_id));
+        });
 
         const parts = String(dl.deadline_iso || '2027-01-01').split('-');
         const yrMonth = `${parts[0] || '2027'}-${parts[1] || '01'}`;
@@ -784,7 +811,10 @@ function buildDeadlinesView(deadlines) {
                 el('div', null, [
                   el('div', {
                     className: 'mono',
-                    text: `Conflicting source: ${cf.conflicting_artifact_id || cf.source_artifact_id || 'Cross-modal note'} (match ${Math.round(Number(cf.similarity || 0.85) * 100)}%)`,
+                    text:
+                      cf.similarity !== undefined && cf.similarity !== null
+                        ? `Conflicting source: ${cf.conflicting_artifact_id || cf.source_artifact_id || 'Cross-modal note'} (match ${Math.round(Number(cf.similarity) * 100)}%)`
+                        : `Conflicting source: ${cf.conflicting_artifact_id || cf.source_artifact_id || 'Cross-modal note'}`,
                   }),
                   el('blockquote', {
                     className: 'quote-callout',

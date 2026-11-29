@@ -35,6 +35,7 @@
 }
 
 :root {
+  color-scheme: light;
   /* Crisp Pure White Light Theme & Deep Ink */
   --bg-canvas: #FFFFFF;
   --bg-surface: #FFFFFF;
@@ -97,6 +98,7 @@
    MATTE CHARCOAL DARKROOM THEME (Leica / Braun Instrument Dark Mode)
    ========================================================================== */
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg-canvas: #111110;
   --bg-surface: #181816;
   --bg-subtle: #20201D;
@@ -1167,6 +1169,28 @@ body {
   cursor: pointer;
 }
 
+.control-select option {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.approval-note-input {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  min-width: 240px;
+  flex: 1;
+}
+
+.approval-note-input::placeholder {
+  color: var(--ink-muted);
+}
+
 .btn-secondary {
   appearance: none;
   border: 1px solid var(--border-strong);
@@ -1251,6 +1275,17 @@ body {
   background: var(--signal-danger-wash);
   border-top-color: var(--signal-danger);
   color: var(--signal-danger-ink);
+}
+
+.pipeline-node[data-state="quarantined"] {
+  background: var(--signal-quarantine-wash);
+  border-top-color: var(--signal-quarantine);
+  color: var(--signal-quarantine-ink);
+}
+
+.pipeline-node[data-state="quarantined"] .mono {
+  color: var(--signal-quarantine-ink);
+  opacity: 0.9;
 }
 
 .pipeline-step-num {

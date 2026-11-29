@@ -802,19 +802,27 @@ function buildXRayInspectorCard(detail, scannerMode) {
 function buildApprovalCard(appr, showToast) {
   const isPending = appr.status === 'PENDING';
   const stickerCls =
-    appr.status === 'APPROVED' ? 'sticker-safe' : appr.status === 'REJECTED' ? 'sticker-danger' : 'sticker-warn';
+    appr.status === 'APPROVED'
+      ? 'sticker-safe'
+      : appr.status === 'REJECTED'
+      ? 'sticker-danger'
+      : appr.status === 'SUPERSEDED_ROLLBACK'
+      ? 'sticker-cobalt'
+      : 'sticker-warn';
   const statusLabel =
     appr.status === 'APPROVED'
       ? 'Approved (saved locally)'
       : appr.status === 'REJECTED'
       ? 'Rejected'
+      : appr.status === 'SUPERSEDED_ROLLBACK'
+      ? 'Superseded by rollback'
       : 'Waiting for you';
 
   const noteInput = el('input', {
     type: 'text',
     id: `approvalNote-${appr.approval_id}`,
     name: `approval_note_${appr.approval_id}`,
-    className: 'control-select',
+    className: 'approval-note-input',
     placeholder: 'Add an optional note for the audit log...',
     'aria-label': 'Approval decision note',
     dataset: { approvalNoteId: appr.approval_id },

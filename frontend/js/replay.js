@@ -760,6 +760,8 @@ export function renderReplayTab(container, showToast, onNavigateTab) {
       if (!node) continue;
       if (currentEntry.stage === 'KILLED') {
         node.dataset.state = i <= lastStageBeforeKillIdx ? 'killed' : 'idle';
+      } else if (currentEntry.stage === 'QUARANTINE') {
+        node.dataset.state = i === 0 ? 'done' : i === 1 ? 'quarantined' : 'idle';
       } else if (REPLAY_STAGE_KEYS[i] === currentEntry.stage) {
         node.dataset.state = 'active';
       } else if (activeIdx > i) {

@@ -8,61 +8,14 @@
  *    controlled by the 4-bar Sound Equalizer button in the top Command Bar.
  */
 
-import { setCssVar } from './dom.js';
 import { store } from './store.js';
 
 let audioCtx = null;
 
-function isReducedMotion() {
-  return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-}
-
 /**
- * Attach delegated `pointermove` / `pointerleave` 3D tilt listener via `requestAnimationFrame` + CSSOM.
+ * Tactile motion hook (unused 3D card pointer tilt removed to avoid dead document-wide pointermove overhead).
  */
-export function initTactileMotion() {
-  let rafId = null;
-  let activeCard = null;
-
-  const resetActiveCard = () => {
-    if (activeCard) {
-      setCssVar(activeCard, '--rx', '0deg');
-      setCssVar(activeCard, '--ry', '0deg');
-      activeCard = null;
-    }
-  };
-
-  document.addEventListener(
-    'pointermove',
-    (e) => {
-      if (isReducedMotion() || e.pointerType === 'touch') return;
-      const card = e.target.closest ? e.target.closest('.bento-card.card-lift') : null;
-      if (!card) {
-        resetActiveCard();
-        return;
-      }
-      if (activeCard && activeCard !== card) {
-        setCssVar(activeCard, '--rx', '0deg');
-        setCssVar(activeCard, '--ry', '0deg');
-      }
-      activeCard = card;
-      if (rafId) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        if (!activeCard) return;
-        const rect = activeCard.getBoundingClientRect();
-        const nx = (e.clientX - rect.left) / Math.max(1, rect.width) - 0.5;
-        const ny = (e.clientY - rect.top) / Math.max(1, rect.height) - 0.5;
-        setCssVar(activeCard, '--rx', `${(-ny * 3.2).toFixed(2)}deg`);
-        setCssVar(activeCard, '--ry', `${(nx * 3.2).toFixed(2)}deg`);
-      });
-    },
-    { passive: true }
-  );
-
-  document.addEventListener('pointerleave', resetActiveCard);
-  window.addEventListener('blur', resetActiveCard);
-}
+export function initTactileMotion() {}
 
 /**
  * Synthesize an audible procedural Web Audio API chime when `store.getState().soundEnabled` is true.
