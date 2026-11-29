@@ -130,6 +130,17 @@ def _check_required_files() -> list[str]:
         df_text = dockerfile.read_text(encoding="utf-8", errors="ignore")
         if "--no-build-isolation" in df_text and "setuptools" not in df_text:
             errs.append("Dockerfile uses --no-build-isolation without installing setuptools (breaks python:3.12-slim)")
+    # Static zero-innerHTML proof for the frontend (comments stripped first)
+    unsafe_dom = re.compile(
+        r"\.(?:innerHTML|outerHTML)\s*\+?=|insertAdjacentHTML\s*\(|document\.write(?:ln)?\s*\("
+    )
+    for js_file in sorted((_ROOT / "frontend" / "js").glob("*.js")):
+        js_text = js_file.read_text(encoding="utf-8", errors="ignore")
+        js_text = re.sub(r"/\*.*?\*/", "", js_text, flags=re.DOTALL)
+        js_text = re.sub(r"(?m)^\s*//.*$", "", js_text)
+        m_dom = unsafe_dom.search(js_text)
+        if m_dom:
+            errs.append(f"Unsafe DOM sink in frontend/js/{js_file.name}: {m_dom.group(0)!r}")
     # Verify zero host username/absolute path leaks in public docs & audit artifacts
     for rel in PUBLIC_ARTIFACTS_FOR_PATH_CHECK:
         fp = _ROOT / rel

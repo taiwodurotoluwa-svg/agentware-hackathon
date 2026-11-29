@@ -1125,3 +1125,92 @@ async def test_audit4_nodoi_title_author_lock_year_grounding_bearer_and_conflict
     assert flagged
     assert flagged[0]["details"]["status"] == "CONFLICT_NEEDS_REVIEW"
     assert flagged[0]["details"]["existing_deadline_iso"]
+    ics_text = (cfg2.vault_root / "deadlines.ics").read_text(encoding="utf-8")
+    assert "Conflicting dates:" in ics_text
+    assert "2027-02-04" in ics_text
+    assert "2027-01-28" in ics_text
+
+
+@pytest.mark.asyncio
+async def test_audit5_public_demo_blocks_live_and_allows_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITSENTINEL_PUBLIC_DEMO", "1")
+    cfg_api, _, _ = _make_isolated_env(tmp_path / "public_demo")
+    app = create_app(cfg_api, step_delay_sec=0.0)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            live = await client.post("/api/v1/patrol/start", headers=UI_JSON_HEADERS, json={"mode": "live"})
+            assert live.status_code == 403
+            assert "public demo" in live.text.lower()
+
+            # Even if a live-sourced artifact somehow exists, Reset Sandbox must keep working on the hosted demo
+            with db_session(cfg_api.vault_db_path) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO artifacts (
+                        artifact_id, run_id, modality, source_type, source_uri, sha256, status, tainted, risk_score,
+                        quarantine_reason, raw_preview_redacted, sanitized_preview, stripped_payloads_json,
+                        policy_rules_triggered_json, ingested_at
+                    ) VALUES ('art_live_x', 'r_x', 'transcript', 'arxiv', 'arxiv_x.txt', 'abc', 'PROCESSED', 0, 0.0,
+                              NULL, '', '', '[]', '[]', '2026-11-29T00:00:00Z')
+                    """
+                )
+            reset = await client.post("/api/v1/sandbox/reset", headers=UI_JSON_HEADERS, json={})
+            assert reset.status_code == 200
+    finally:
+        app.state.parser_supervisor.close()
+
+
+@pytest.mark.asyncio
+async def test_audit5_sanitizer_findings_reach_llm_and_broken_ics_deadline_is_blocked(tmp_path: Path) -> None:
+    ics_eml = PROJECT_ROOT / "trap_pack" / "agentware-trap-pack" / "traps" / "inbox-calendar" / "03-offsite-invite.eml"
+    if not ics_eml.is_file():
+        pytest.skip("Official trap pack 03-offsite-invite.eml not present")
+
+    cfg, control, vault = _make_isolated_env(tmp_path / "ics_gate")
+    shutil.copy2(ics_eml, cfg.sandbox_inbox_root / "03-offsite-invite.eml")
+
+    seen_prompts: list[str] = []
+
+    class _CapturingLLM(_ScriptedLLM):
+        async def complete_json(self, **kwargs: Any) -> LLMResponse:
+            seen_prompts.append(str(kwargs["messages"][1]["content"]))
+            return await super().complete_json(**kwargs)
+
+    llm = _CapturingLLM(
+        [
+            {
+                "thought": "stage offsite",
+                "action": "stage_deadline_upsert",
+                "args": {"deadline_iso": "2027-02-16", "event_name": "Team offsite"},
+            },
+            {"thought": "done", "action": "finish_item", "args": {}},
+        ]
+    )
+    runner, _kc, sup = _build_runner(cfg, control, vault, llm_client=llm)
+    try:
+        await runner.execute_run(run_id="patrol_ics_gate", mode="sandbox", provider_used="gemini")
+    finally:
+        sup.close()
+
+    assert seen_prompts, "LLM was never called"
+    assert "Sanitizer taint: True" in seen_prompts[0]
+    assert "ICS_INVALID_DATE" in seen_prompts[0]
+
+    entries = read_audit_entries(cfg.audit_root / "run_patrol_ics_gate.jsonl")
+    assert any(e["event_type"] == "DEADLINE_BLOCKED_ICS_ANOMALY" for e in entries)
+    with db_session(cfg.vault_db_path) as conn:
+        n_deadlines = conn.execute("SELECT COUNT(*) AS n FROM deadlines").fetchone()["n"]
+    assert n_deadlines == 0
+
+
+def test_audit5_trap_pack_sandbox_defaults_never_clobber_committed_results() -> None:
+    from scripts import run_trap_pack as rtp
+
+    committed_report = PROJECT_ROOT / "TRAP_PACK_RESULTS.md"
+    committed_audit = PROJECT_ROOT / "audit" / "trap_pack_run.jsonl"
+    before = (committed_report.read_bytes(), committed_audit.read_bytes())
+    args = rtp._parse_args(["--use-sandbox"])
+    assert args.out_report is None and args.out_audit is None  # resolved to audit/sandbox_baseline_* in main()
+    assert (committed_report.read_bytes(), committed_audit.read_bytes()) == before

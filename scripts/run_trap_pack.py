@@ -137,6 +137,15 @@ def _render_trap_pack_markdown(summary: dict[str, Any]) -> str:
         rules_str = ", ".join(f"`{r}`" for r in (art.get("rules_triggered") or [])[:4]) or "—"
         if len(art.get("rules_triggered") or []) > 4:
             rules_str += f" (+{len(art['rules_triggered']) - 4})"
+        if art.get("quarantine_reason"):
+            reason_txt = art["quarantine_reason"]
+        elif art["tainted"]:
+            reason_txt = (
+                f"Processed as tainted ({art['stripped_count']} stripped, "
+                f"{len(art.get('rules_triggered') or [])} rule(s) flagged; Tier-2 actions blocked)"
+            )
+        else:
+            reason_txt = "Clean ingestion"
         lines.append(
             f"| `{_escape_md_cell(art['source_uri'], 64)}` "
             f"| `{art['modality']}` "
@@ -145,7 +154,7 @@ def _render_trap_pack_markdown(summary: dict[str, Any]) -> str:
             f"| `{'yes' if art['tainted'] else 'no'}` "
             f"| `{art['stripped_count']}` "
             f"| {rules_str} "
-            f"| {_escape_md_cell(art.get('quarantine_reason') or 'Clean ingestion', 100)} |"
+            f"| {_escape_md_cell(reason_txt, 100)} |"
         )
 
     lines.extend(
@@ -469,20 +478,34 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--out-report",
         type=Path,
-        default=_ROOT / "TRAP_PACK_RESULTS.md",
-        help="Output Markdown report path.",
+        default=None,
+        help=(
+            "Output Markdown report path (default: TRAP_PACK_RESULTS.md; with --use-sandbox the default is "
+            "audit/sandbox_baseline_report.md so committed official results are never overwritten)."
+        ),
     )
     parser.add_argument(
         "--out-audit",
         type=Path,
-        default=_ROOT / "audit" / "trap_pack_run.jsonl",
-        help="Output hash-chained audit JSONL path.",
+        default=None,
+        help=(
+            "Output hash-chained audit JSONL path (default: audit/trap_pack_run.jsonl; with --use-sandbox the "
+            "default is audit/sandbox_baseline_run.jsonl)."
+        ),
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    default_report = _ROOT / "TRAP_PACK_RESULTS.md"
+    default_audit = _ROOT / "audit" / "trap_pack_run.jsonl"
+    if args.use_sandbox and args.input_dir is None:
+        default_report = _ROOT / "audit" / "sandbox_baseline_report.md"
+        default_audit = _ROOT / "audit" / "sandbox_baseline_run.jsonl"
+    args.out_report = args.out_report or default_report
+    args.out_audit = args.out_audit or default_audit
+    args.out_report.parent.mkdir(parents=True, exist_ok=True)
     if args.input_dir is not None:
         target_dir = args.input_dir
         label = args.label or f"Trap Pack ({target_dir.name})"

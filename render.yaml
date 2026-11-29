@@ -9,3 +9,5 @@ services:
     envVars:
       - key: LITSENTINEL_LIVE_SERVER
         value: "0"
+      - key: LITSENTINEL_PUBLIC_DEMO
+        value: "1"

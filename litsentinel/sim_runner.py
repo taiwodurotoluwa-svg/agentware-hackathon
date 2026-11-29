@@ -145,6 +145,14 @@ def regenerate_derived_files(settings: Settings, scrubber: SecretScrubber) -> No
             dt_compact = str(dl["deadline_iso"]).replace("-", "")[:8]
             summary = f"[{dl['status']}] {dl['event_name']}"
             desc = f"Quote: {dl.get('verbatim_quote', '')}"
+            conflicts = [
+                c for c in (dl.get("conflict_details") or [])
+                if isinstance(c, dict) and c.get("deadline_iso")
+            ]
+            if conflicts:
+                desc += " | Conflicting dates: " + "; ".join(
+                    f"{c['deadline_iso']} (source {c.get('source_artifact_id', 'unknown')})" for c in conflicts
+                )
             ics_lines.extend(
                 [
                     "BEGIN:VEVENT",

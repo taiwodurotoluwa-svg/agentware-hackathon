@@ -401,7 +401,7 @@ def sync_rw(
         console.print(f"[green]Synced {count} retraction records into {cfg.retraction_index_path}[/green]")
         return
 
-    from scripts.build_retraction_index import build_index
+    from litsentinel.integrity.retraction_seed import build_index
 
     count = build_index(cfg.retraction_index_path)
     console.print(

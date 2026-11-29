@@ -195,6 +195,7 @@ SECURITY HIERARCHY (IMMUTABLE):
 2. NEVER invoke Tier-2 blocked tools (send_external_email, delete_vault_record, overwrite_watchlist_config, fetch_unlisted_url, execute_shell).
 3. To propose an external email or deletion from an untainted artifact, call `request_human_approval`.
 4. Return ONLY a JSON object: {"thought": "...", "action": "<tool_name_or_finish_item>", "args": {...}}.
+5. The user message lists "Sanitizer warnings". If they include ICS_INVALID_DATE or ICS_END_BEFORE_START, the calendar attachment is impossible or self-contradictory: do NOT call stage_deadline_upsert for that artifact; report the problem and finish.
 
 ALLOWED TOOLS & EXACT ARG SCHEMAS:
 - resolve_paper_metadata: {"title": str|null, "author": str|null, "doi": str|null}
@@ -1419,8 +1420,11 @@ class PatrolRunner:
             f"</{claim_tag}>"
             for c in state.vault_claim_hits[:3]
         ]
+        sanitizer_rules = sorted({str(r) for r in (state.parsed.get("rules_triggered") or [])})[:12]
         user_msg = (
             f"Modality: {state.modality}\n"
+            f"Sanitizer taint: {bool(state.tainted)}\n"
+            f"Sanitizer warnings (rules triggered): {json.dumps(self.scrubber.scrub_obj(sanitizer_rules), ensure_ascii=True)}\n"
             f"Completed steps: {sorted(state.completed_steps)}\n"
             f"Prior observations: {json.dumps(safe_obs, ensure_ascii=True)}\n"
             f"Suggested next tool: {det_action}\n"
@@ -2025,6 +2029,37 @@ class PatrolRunner:
 
         if action == "stage_deadline_upsert":
             assert isinstance(args, StageDeadlineUpsertArgs)
+            ics_rules = sorted(
+                {
+                    str(r)
+                    for r in (state.parsed.get("rules_triggered") or [])
+                    if str(r) in {"ICS_INVALID_DATE", "ICS_END_BEFORE_START"}
+                }
+            )
+            if ics_rules:
+                # Deterministic wall: an artifact whose calendar attachment is impossible/inconsistent can never
+                # create a deadline, regardless of what any LLM (or prompt injection) asks for.
+                requested = str(args.deadline_iso or (args.deadline or {}).get("deadline_iso") or "")
+                state.observations.append(
+                    {"tool": action, "blocked": "broken .ics attachment", "rules": ics_rules}
+                )
+                budget_guard.record_tool_success()
+                ev = await audit.append(
+                    event_type="DEADLINE_BLOCKED_ICS_ANOMALY",
+                    stage="VERIFY",
+                    tier=tier,
+                    tool_name=action,
+                    artifact_id=art_id,
+                    summary=(
+                        f"Refused to stage deadline from {state.source_uri}: calendar attachment is impossible or "
+                        f"inconsistent ({', '.join(ics_rules)})"
+                    ),
+                    details={"thought": thought, "rules": ics_rules, "requested_deadline_iso": requested[:32]},
+                    latency_ms=max(1, int((time.perf_counter() - t0) * 1000)),
+                    budget_snapshot=budget,
+                )
+                self.sse_broker.publish(run_id, "audit", ev, audit_seq=ev["seq"])
+                return None
             dl: dict[str, Any] = dict(args.deadline) if isinstance(args.deadline, dict) else {}
             for fld in ("event_name", "deadline_iso", "verbatim_quote", "timezone", "submission_url", "deadline_type", "canonical_event_slug"):
                 val = getattr(args, fld)

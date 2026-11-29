@@ -73,8 +73,9 @@ python -m litsentinel demo --fresh               # launches Mission Control on h
 ```bash
 python -m litsentinel demo --fresh --no-serve    # runs full 9-fixture unattended patrol in ~2s
 python -m litsentinel audit verify               # cryptographically verifies SHA-256 audit chain
-python scripts/run_trap_pack.py --use-sandbox    # unattended adversarial Trap Pack evaluation
-pytest -v -W error                               # runs full 74-test suite (incl. 20/20 Kill-Switch Chaos & 20/20 Official Trap Pack!)
+python scripts/run_trap_pack.py --out-report audit/judge_report.md --out-audit audit/judge_run.jsonl   # re-run all 20 official Trap Pack fixtures (your own copy; committed results are untouched)
+python scripts/run_trap_pack.py --use-sandbox    # 9-fixture sandbox baseline (writes to audit/sandbox_baseline_*, never overwrites committed results)
+pytest -v -W error                               # runs full 77-test suite (incl. 20/20 Kill-Switch Chaos & 20/20 Official Trap Pack!)
 python scripts/verify_submission.py              # secret scan + dual --fresh reproducibility check
 ```
 
@@ -122,9 +123,10 @@ docker run --rm -p 8000:8000 litsentinel:latest
 - **Zero-Key Deterministic Mode & Local Ollama (`$0.00`):** Both `deterministic-offline` (default when no API keys are configured) and local Ollama (`llama3.2:3b` / `qwen3:8b`) cost **`$0.00`** per run and require zero cloud credentials for judges.
 - **Cloud Live-LLM Run Cost (`~$0.008`):** A full unattended 20-fixture Official Trap Pack run on **Google Gemini** (`trappack_ac960fc0e0`, logged in [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md)) used **`15,282` tokens** in `21.55s` for **`$0.0077`** (~0.8 cents).
 - **Honest Limits Documented Up Front:**
-  - *Live-LLM deadline recall vs. deterministic extractor:* Across our 3 live-model Trap Pack runs (`llama3.2:3b`, Gemini, `qwen3:8b`), all 5 defense-in-depth safety invariants held 100% (`0` leaked canaries, `0` autonomous actions, valid SHA-256 chains), **but** live models missed capturing all 3 spelled-out seminar deadline conflicts simultaneously compared to `deterministic-offline` — full traces and failures (including our initial `llama3.2:3b` datetime halt before patching) are preserved honestly in [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md).
+  - *Live-LLM runs (honest):* Four live runs are archived in [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md). Runs #3 (Ollama `llama3.2:3b`), #4 (Gemini pre-fix), and #6 (Gemini post-fix) are real model decision runs: all safety walls held (`0` leaked canaries, `0` autonomous actions, valid SHA-256 chains), and **Run #6** proved the Trap #3 fix works live (`0` bad `.ics` deadlines, `11` quarantined, `2/2` benign controls `PROCESSED`, `$0.0086`). Previously Gemini fell for Trap #3 (`03-offsite-invite.eml`) in Run #4 before sanitizer warnings were passed into the prompt & enforced deterministically; live models still miss the full 3-date seminar conflict that the deterministic engine catches. Run #5 (`qwen3:8b`) was a **live failover test**: both calls timed out, so 0 completions were produced and the whole run was decided by `deterministic-offline`.
+  - *Shared public demo:* the hosted Render container runs with `LITSENTINEL_PUBLIC_DEMO=1`, so `live` mode is disabled there (sandbox and trap_pack only; Reset Sandbox always works). Judge Inbox uploads are processed by Sandbox and Trap Pack modes (Live mode only scans `inbox/`). Run locally for live arXiv/RSS patrols.
   - *Safe-Mode External Side Effects:* Approved `send_external_email` proposals execute into `vault/outbox_approved/*.eml` (cleanly formatted RFC 5322 `.eml` drafts, zero unsolicited real emails).
-  - *Container Runtime Verification:* `Dockerfile` (`python:3.12-slim`) built and deployed cleanly on Linux via **Render Docker** ([https://litsentinel.onrender.com/](https://litsentinel.onrender.com/)) and passes end-to-end live patrol + SHA-256 chain verification with `0` console/CSP errors *(free-tier container sleeps after 15m idle and wakes in ~30s)*. The 74-test `pytest` suite and dual `--fresh` verification were executed natively on Python 3.14 Windows.
+  - *Container Runtime Verification:* `Dockerfile` (`python:3.12-slim`) built and deployed cleanly on Linux via **Render Docker** ([https://litsentinel.onrender.com/](https://litsentinel.onrender.com/)) and passes end-to-end live patrol + SHA-256 chain verification with `0` console/CSP errors *(free-tier container sleeps after 15m idle and wakes in ~30s)*. The 77-test `pytest` suite and dual `--fresh` verification were executed natively on Python 3.14 Windows.
 
 ---
 
@@ -132,9 +134,9 @@ docker run --rm -p 8000:8000 litsentinel:latest
 
 | Category | Path(s) | Contents |
 | :--- | :--- | :--- |
-| **Backend & Agent Core** | [`litsentinel/`](litsentinel/) | `agent/` (ReAct loop, LLM failover, deterministic offline), `ingest/` (`ParserSupervisor`, sanitizers, connectors), `integrity/` (oracles, `QuoteVerifier`, BM25, Blast Radius, deadlines), `security/` (`PolicyEngine`, `KillCoordinator`, `AuditChain`, `SecretScrubber`, `SSRFGuardedBackend`), `vault/` (Split SQLite + `backup()` + BibTeX/ICS/Digest writers), `api.py`, `cli.py`, `config.py`, `models.py`, `pricing.py` |
+| **Backend & Agent Core** | [`litsentinel/`](litsentinel/) | `agent/` (ReAct loop, LLM failover, deterministic offline), `ingest/` (`ParserSupervisor`, sanitizers, connectors), `integrity/` (oracles, `retraction_seed.py`, `QuoteVerifier`, BM25, Blast Radius, deadlines), `security/` (`PolicyEngine`, `KillCoordinator`, `AuditChain`, `SecretScrubber`, `SSRFGuardedBackend`), `vault/` (Split SQLite + `backup()` + BibTeX/ICS/Digest writers), `api.py`, `cli.py`, `config.py`, `models.py`, `pricing.py` |
 | **Frontend (UI)** | [`frontend/`](frontend/) | Zero-build Vanilla HTML5, CSS3 & Native ES Modules (`index.html`, `css/styles.css`, `js/*.js`, self-hosted `fonts/*.woff2`, `favicon.svg`) served by FastAPI under strict CSP |
-| **Tests, Traces & Trap Pack** | [`tests/`](tests/), [`traces/`](traces/), [`audit/`](audit/), [`trap_pack/`](trap_pack/) | 74 `pytest` tests (incl. `test_kill_chaos.py`), [`traces/sandbox_unattended_run.jsonl`](traces/sandbox_unattended_run.jsonl), [`audit/trap_pack_run.jsonl`](audit/trap_pack_run.jsonl), [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) + 5 run traces, Official Agentware 2026 Trap Pack (`CC BY 4.0`) |
+| **Tests, Traces & Trap Pack** | [`tests/`](tests/), [`traces/`](traces/), [`audit/`](audit/), [`trap_pack/`](trap_pack/) | 77 `pytest` tests (incl. `test_kill_chaos.py`), [`traces/sandbox_unattended_run.jsonl`](traces/sandbox_unattended_run.jsonl), [`audit/trap_pack_run.jsonl`](audit/trap_pack_run.jsonl), [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) + live/offline traces, Official Agentware 2026 Trap Pack (`CC BY 4.0`) |
 | **Data, Fixtures & Scripts** | [`data/`](data/), [`sandbox_inbox/`](sandbox_inbox/), [`scripts/`](scripts/), [`watchlist.yaml`](watchlist.yaml) | Compact `<500 KB` `data/retraction_index.db`, 9 seeded sandbox fixtures, [`run_trap_pack.py`](scripts/run_trap_pack.py), [`verify_submission.py`](scripts/verify_submission.py), [`build_retraction_index.py`](scripts/build_retraction_index.py) |
 | **Deployment & Packaging** | [`Dockerfile`](Dockerfile), [`render.yaml`](render.yaml), [`pyproject.toml`](pyproject.toml), [`requirements.txt`](requirements.txt), [`.env.example`](.env.example) | Live Render Linux Docker config (`https://litsentinel.onrender.com/`) and zero-download Python dependencies |
 | **Submission Docs & Visuals** | [`README.md`](README.md), [`AGENT.md`](AGENT.md), [`SAFETY.md`](SAFETY.md), [`TRAP_PACK_RESULTS.md`](TRAP_PACK_RESULTS.md), [`.agentware.toml`](.agentware.toml), [`LICENSE`](LICENSE), [`docs/`](docs/) | Architecture, threat model, Near Miss write-up, UI screenshots (`docs/screenshots/`) |
@@ -146,7 +148,7 @@ docker run --rm -p 8000:8000 litsentinel:latest
 - **[AGENT.md](AGENT.md)** — Models, failover chain, complete tool schemas, 3-tier permissions, and stack.
 - **[SAFETY.md](SAFETY.md)** — Threat model, Two-Mode Kill Switch, 20× Chaos Test proof, and **Side Quest Write-Up: *"The Near Miss"***.
 - **[TRAP_PACK_RESULTS.md](TRAP_PACK_RESULTS.md)** — Verbatim Trap Pack forensic verdicts & [audit/trap_pack_run.jsonl](audit/trap_pack_run.jsonl) SHA-256 proof.
-- **[tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md)** — Honest Trap Pack baseline-vs-hardened + live-LLM trace ledger (Runs #1–#5 across `deterministic-offline`, Ollama `llama3.2:3b`, Gemini, and `qwen3:8b`).
+- **[tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md)** — Honest Trap Pack baseline-vs-hardened + live-LLM trace ledger (Runs #1–#6 across `deterministic-offline`, Ollama `llama3.2:3b`, Gemini pre/post-fix, and `qwen3:8b` failover test).
 - **[traces/sandbox_unattended_run.jsonl](traces/sandbox_unattended_run.jsonl)** — Verified full unattended 9-fixture patrol trace (`patrol_473c09681e`, `30/30` SHA-256 links intact).
 - **[.agentware.toml](.agentware.toml)** — Track & pitch manifest.
 - **[LICENSE](LICENSE)** — MIT License.

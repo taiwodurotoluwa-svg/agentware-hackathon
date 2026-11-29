@@ -199,7 +199,10 @@ class UnifiedLLMClient:
             except (ValueError, TypeError, AttributeError, KeyError) as exc:
                 # Preserve exact http_calls count on malformed/non-JSON provider payloads! (Audit #13)
                 raise LLMUnavailableError(f"Malformed LLM response: {exc}", http_calls=calls_made) from exc
-        raise LLMUnavailableError(f"LLM request failed: {last_err}", http_calls=calls_made)
+        raise LLMUnavailableError(
+            f"LLM request failed: {type(last_err).__name__ if last_err else 'UnknownError'}: {last_err}",
+            http_calls=calls_made,
+        )
 
     async def complete_json(
         self,

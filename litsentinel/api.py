@@ -143,6 +143,7 @@ def create_app(
     runner_mode: str = "real",
 ) -> FastAPI:
     cfg = settings or Settings.from_root()
+    public_demo = os.getenv("LITSENTINEL_PUBLIC_DEMO", "").strip().lower() in {"1", "true", "yes"}
     cfg.ensure_dirs()
     init_databases(cfg.control_db_path, cfg.vault_db_path)
 
@@ -385,8 +386,19 @@ def create_app(
                     detail=f"Patrol '{kill_coordinator.active_run_id or 'kill_in_progress'}' is already RUNNING or finalizing kill",
                 )
 
+            if public_demo and payload.mode == "live":
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Live mode is disabled on the shared public demo (sandbox and trap_pack only). "
+                        "Run LitSentinel locally to use live arXiv/RSS patrols."
+                    ),
+                )
+
             if payload.fresh:
-                if payload.mode == "live" or cfg.live_server_mode or vault_store.has_live_artifacts():
+                if payload.mode == "live" or cfg.live_server_mode or (
+                    not public_demo and vault_store.has_live_artifacts()
+                ):
                     raise HTTPException(
                         status_code=409,
                         detail="Cannot use fresh=true in live mode or when vault holds live-ingested artifacts",
@@ -802,7 +814,7 @@ def create_app(
         async with app.state.run_lock:
             if kill_coordinator.active_run_id is not None or kill_coordinator.is_killing:
                 raise HTTPException(status_code=409, detail="Cannot reset sandbox while a patrol or kill sequence is active")
-            if cfg.live_server_mode or vault_store.has_live_artifacts():
+            if cfg.live_server_mode or (not public_demo and vault_store.has_live_artifacts()):
                 raise HTTPException(
                     status_code=409,
                     detail="Sandbox reset is blocked in live mode or when vault contains live-ingested artifacts",
