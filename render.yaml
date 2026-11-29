@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: litsentinel
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
+    autoDeploy: true
+    envVars:
+      - key: LITSENTINEL_LIVE_SERVER
+        value: "0"
