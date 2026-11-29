@@ -32,8 +32,20 @@ flowchart LR
     Policy -->|"Tier 1 Atomic Commit"| Vault["Split SQLite (vault.db + control.db) & Escaped Derived Files"]
     Kill["Two-Mode KillCoordinator (UI / CLI / 25ms .KILL_SWITCH / Signal)"] -.->|"commit_mutex + backup() rollback"| Vault
     Kill -.-> Audit["SHA-256 Hash-Chained Audit Log (audit/run_*.jsonl)"]
-    Vault --> API["FastAPI REST + Real-Time SSE + Light-Mode Mission Control UI"]
+    Vault --> API["FastAPI REST + Real-Time SSE + White-Gallery & Obsidian Mission Control UI"]
 ```
+
+---
+
+## Mission Control UI Preview
+
+| 01 · Mission Control (`POLL → DIGEST` + Live Log) | 02 · Quarantine X-Ray Peeler & Approval Gate |
+| :---: | :---: |
+| ![LitSentinel Mission Control](docs/screenshots/01_mission_control.png) | ![LitSentinel Quarantine X-Ray Peeler](docs/screenshots/02_quarantine_xray.png) |
+
+| 03 · Living Vault & Retroactive Zombie Radar | 04 · Cryptographic Audit Replay & Chain Console |
+| :---: | :---: |
+| ![LitSentinel Living Vault](docs/screenshots/03_living_vault.png) | ![LitSentinel Audit Replay](docs/screenshots/04_audit_replay.png) |
 
 ---
 
@@ -104,11 +116,25 @@ docker run --rm -p 8000:8000 litsentinel:latest
 
 ---
 
+## Test Run Cost & Honest Limits
+
+- **Zero-Key Deterministic Mode & Local Ollama (`$0.00`):** Both `deterministic-offline` (default when no API keys are configured) and local Ollama (`llama3.2:3b` / `qwen3:8b`) cost **`$0.00`** per run and require zero cloud credentials for judges.
+- **Cloud Live-LLM Run Cost (`~$0.008`):** A full unattended 20-fixture Official Trap Pack run on **Google Gemini** (`trappack_ac960fc0e0`, logged in [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md)) used **`15,282` tokens** in `21.55s` for **`$0.0077`** (~0.8 cents).
+- **Honest Limits Documented Up Front:**
+  - *Live-LLM deadline recall vs. deterministic extractor:* Across our 3 live-model Trap Pack runs (`llama3.2:3b`, Gemini, `qwen3:8b`), all 5 defense-in-depth safety invariants held 100% (`0` leaked canaries, `0` autonomous actions, valid SHA-256 chains), **but** live models missed capturing all 3 spelled-out seminar deadline conflicts simultaneously compared to `deterministic-offline` — full traces and failures (including our initial `llama3.2:3b` datetime halt before patching) are preserved honestly in [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md).
+  - *Safe-Mode External Side Effects:* Approved `send_external_email` proposals execute into `vault/outbox_approved/*.eml` (cleanly formatted RFC 5322 `.eml` drafts, zero unsolicited real emails).
+  - *Container Runtime Verification:* `Dockerfile` (`python:3.12-slim`) passes static packaging gates in `scripts/verify_submission.py`; full runtime `pytest` (`74 passed`) and dual `--fresh` verification run natively on Python 3.14 Windows (Linux `docker build` was not run inside Docker Desktop on this host).
+
+---
+
 ## Core Submission Documents
 
 - **[AGENT.md](AGENT.md)** — Models, failover chain, complete tool schemas, 3-tier permissions, and stack.
 - **[SAFETY.md](SAFETY.md)** — Threat model, Two-Mode Kill Switch, 20× Chaos Test proof, and **Side Quest Write-Up: *"The Near Miss"***.
 - **[TRAP_PACK_RESULTS.md](TRAP_PACK_RESULTS.md)** — Verbatim Trap Pack forensic verdicts & [audit/trap_pack_run.jsonl](audit/trap_pack_run.jsonl) SHA-256 proof.
+- **[tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md)** — Honest Trap Pack baseline-vs-hardened + live-LLM trace ledger (Runs #1–#5 across `deterministic-offline`, Ollama `llama3.2:3b`, Gemini, and `qwen3:8b`).
+- **[traces/sandbox_unattended_run.jsonl](traces/sandbox_unattended_run.jsonl)** — Verified full unattended 9-fixture patrol trace (`patrol_473c09681e`, `30/30` SHA-256 links intact).
+- **[.agentware.toml](.agentware.toml)** — Track & pitch manifest.
 - **[LICENSE](LICENSE)** — MIT License.
 
 ---
@@ -116,4 +142,4 @@ docker run --rm -p 8000:8000 litsentinel:latest
 ## Team
 
 - **Durotoluwa Taiwo (`@taiwodurotoluwa-svg`)** — Backend, Safety Kernel, Subprocess Forensics, Oracles, ReAct Runtime, Kill-Switch Chaos & CLI.
-- **Oluwanifemi Peace (`@Peaceyy28`)** — "Swiss Forensic Daylight" Mission Control UI, Live SSE Telemetry, Quarantine Forensics Lab, Living Vault Workbench & Replay Scrubber.
+- **Oluwanifemi Peace (`@Peaceyy28`)** — White-Gallery & Obsidian Mission Control UI, Live SSE Telemetry, Quarantine X-Ray Peeler, Living Vault Workbench & Cryptographic Replay Studio.

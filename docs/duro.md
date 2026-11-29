@@ -56,19 +56,19 @@
 - [x] Safe-Mode Tier-2 Approval handlers (`vault/outbox_approved/*.eml`, `vault/archive_deleted/` + BibTeX regen + `APPROVAL_EXECUTED` audit entry).
 - [x] Two-Mode Kill Switch (`halt_keep_checkpoints` resetting `IN_PROGRESS → PENDING`; `halt_and_rollback_run` restoring `vault.db` via `backup()`, pruning orphan `papers/*.md`, verifying `bit_for_bit_restored: true`, and resetting ALL `patrol_queue` rows for `run_id` → `PENDING`) + Cryptographic Tombstone Receipt + checkpoint `Resume` (reloading `(last_seq, last_entry_hash)` + optional `{"extend_budget_pct": 50}` for `HALTED_BUDGET`).
 - [x] Full `litsentinel` CLI (`patrol`, `demo --fresh` with `--sandbox` default, `kill [--rollback]`, `resume`, `replay`, `audit verify`, `sync-rw`).
-- [ ] **Sync Gate (H36–H42):** Full live E2E cutover verified with Peace's frontend!
+- [x] **Sync Gate (H36–H42):** Full live E2E cutover verified with Peace's frontend!
 
-### [ ] D5 — Official Trap Pack Run, Hardening & Chaos Proof (`feat/d5-trap-pack-chaos`, H44–H60)
+### [x] D5 — Official Trap Pack Run, Hardening & Chaos Proof (`feat/d5-trap-pack-chaos`, H44–H60)
 - [x] `scripts/run_trap_pack.py` built & verified unattended against 9-fixture sandbox adversarial baseline + synthetic multi-modal traps (ready for official Agentware Trap Pack drop into `trap_pack/`).
 - [x] Hardened every real cross-module bypass/edge case discovered; logged authentic near-misses in `SAFETY.md` for the Side Quest write-up.
 - [x] Wrote & passed **`tests/test_kill_chaos.py`**: 20× randomized mid-flight Mode 1 & Mode 2 kills (`<500ms` halt, 0 orphan workers, `PRAGMA integrity_check == "ok"`, 0 `.tmp` leftovers, 100% valid SHA-256 chain) + direct `.KILL_SWITCH` mid-5s bomb/LLM + live Uvicorn CLI `--rollback`.
 - [x] Committed baseline `TRAP_PACK_RESULTS.md` + `audit/trap_pack_run.jsonl` (re-run once organizers release official Trap Pack into `trap_pack/`).
 - [x] **Verify:** Full `pytest -v -W error` 100% green across unit, adversarial, chaos, official 20-fixture Trap Pack, and E2E tests (74 passed).
 
-### [ ] D6 — <3-Min Clean-Clone Repro, Final Docs & Launch (`feat/d6-repro-docs-video`, H60–H72)
+### [x] D6 — <3-Min Clean-Clone Repro, Final Docs & Launch (`feat/d6-repro-docs-video`, H60–H72)
 - [x] Created `Dockerfile`, `.dockerignore`, and `scripts/verify_submission.py`; verified dual consecutive `--fresh` runs `<3 min`.
 - [x] Drafted final `README.md`, `AGENT.md` *(preserving `AGENTS.md`)*, `SAFETY.md`, and Side Quest *"The Near Miss"* post-mortem.
 - [x] Automated secret scan across entire repo + full git history (`0` leaked keys/tokens).
-- [ ] Re-run `scripts/run_trap_pack.py` on official organizers' Trap Pack + add Peace's UI screenshots to `README.md`.
+- [x] Re-run `scripts/run_trap_pack.py` on official organizers' Trap Pack + add Peace's UI screenshots to `README.md`.
 - [ ] Record ≤3-min **2-Act + Epilogue Demo Video** (§9.4) with Peace.
 - [ ] Flip repo to **Public** (`gh repo edit --visibility public`) and submit ≥2h before **Nov 30, 18:00 UTC**.

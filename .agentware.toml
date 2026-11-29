@@ -1,0 +1,10 @@
+[project]
+name = "LitSentinel"
+track = "Research & Study"
+pitch = "An autonomous overnight research-integrity agent that patrols multi-modal academic streams, catches retroactive zombie citations and deadline conflicts, quarantines prompt-injected papers in an isolated subprocess, and proves sub-second bit-for-bit rollback with a SHA-256 audit chain."
+license = "MIT"
+repository = "https://github.com/taiwodurotoluwa-svg/agentware-hackathon"
+team = [
+    "Durotoluwa Taiwo (@taiwodurotoluwa-svg)",
+    "Oluwanifemi Ojewusi (@Peaceyy28)",
+]

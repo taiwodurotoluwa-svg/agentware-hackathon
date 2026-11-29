@@ -78,5 +78,5 @@ Every ReAct tool call is validated against explicit Pydantic v2 schemas (`TOOL_A
 ## 4. Core Software Stack
 
 - **Runtime:** Python `3.11–3.14` (Docker pinned to `python:3.12-slim`), FastAPI + Uvicorn, Pydantic v2, stdlib `sqlite3` (split `control.db` + `vault.db` in WAL mode), `httpx` + `httpcore`, `PyMuPDF`, `beautifulsoup4`, `defusedxml`, `PyYAML`, `typer`, `rich`.
-- **Frontend:** Zero-build Light-Mode-First Vanilla HTML5 + CSS3 + Native ES Modules (served by FastAPI with strict CSP `default-src 'self'`, zero `innerHTML` for dynamic data).
+- **Frontend:** Zero-build White-Gallery & Obsidian Vanilla HTML5 + CSS3 + Native ES Modules (served by FastAPI with strict CSP `default-src 'self'`, zero `innerHTML` for dynamic data).
 - **Offline Data:** Compact `<500 KB` bundled SQLite retraction index (`data/retraction_index.db`, 28 KB) indexed on both `(doi)` and `(title_norm, first_author_norm)`.
