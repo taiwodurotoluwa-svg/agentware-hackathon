@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LitSentinel — A Manuscript's Second Reading</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <!-- Subtle Top Progress Rail (Driven via CSSOM --progress during live inspection) -->
+  <div id="topProgressRail" class="top-progress-rail" role="progressbar" aria-label="Inspection progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+
+  <div class="app-shell">
+    <!-- ===================================================================
+         FIXED CHARCOAL LEFT SIDEBAR (COMPACT, RESTRAINED ACCENT INDICATOR)
+    =================================================================== -->
+    <aside id="appSidebar" class="app-sidebar" aria-label="Primary navigation">
+      <div class="sidebar-header">
+        <a href="#mission" class="sidebar-brand" data-nav="mission">
+          <span class="sidebar-logo-mark" aria-hidden="true">
+            <span>LS</span>
+            <span id="brandPulseDot" class="brand-pulse-dot"></span>
+          </span>
+          <span class="sidebar-brand-text">
+            <span class="sidebar-brand-name">LitSentinel</span>
+            <span class="sidebar-brand-tag">A second reading</span>
+          </span>
+        </a>
+        <button type="button" id="sidebarCloseBtn" class="sidebar-close-btn" aria-label="Close navigation menu">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Research investigation sections">
+        <div class="sidebar-group-label">Investigation</div>
+        <button type="button" class="nav-item is-active" data-page="mission" id="navBtn-mission">
+          <span class="nav-icon" data-icon-slot="activity"></span>
+          <span class="nav-label">Mission Control</span>
+        </button>
+        <button type="button" class="nav-item" data-page="library" id="navBtn-library">
+          <span class="nav-icon" data-icon-slot="book-open"></span>
+          <span class="nav-label">Library</span>
+          <span id="badgeLibraryCount" class="nav-badge" hidden>0</span>
+        </button>
+        <button type="button" class="nav-item" data-page="upload" id="navBtn-upload">
+          <span class="nav-icon" data-icon-slot="upload"></span>
+          <span class="nav-label">Upload &amp; Setup</span>
+        </button>
+        <button type="button" class="nav-item" data-page="investigations" id="navBtn-investigations">
+          <span class="nav-icon" data-icon-slot="file-text"></span>
+          <span class="nav-label">Investigations</span>
+        </button>
+
+        <div class="sidebar-group-label">Verification &amp; Review</div>
+        <button type="button" class="nav-item" data-page="quarantine" id="navBtn-quarantine">
+          <span class="nav-icon" data-icon-slot="shield-alert"></span>
+          <span class="nav-label">Quarantine &amp; Approvals</span>
+          <span id="badgeQuarantineCount" class="nav-badge badge-amber" hidden>0</span>
+        </button>
+        <button type="button" class="nav-item" data-page="atlas" id="navBtn-atlas">
+          <span class="nav-icon" data-icon-slot="compass"></span>
+          <span class="nav-label">Evidence Atlas</span>
+          <span id="badgeVaultAlerts" class="nav-badge badge-red" hidden>0</span>
+        </button>
+        <button type="button" class="nav-item" data-page="chain" id="navBtn-chain">
+          <span class="nav-icon" data-icon-slot="git-branch"></span>
+          <span class="nav-label">Integrity Chain</span>
+        </button>
+
+        <div class="sidebar-group-label">Records &amp; System</div>
+        <button type="button" class="nav-item" data-page="replay" id="navBtn-replay">
+          <span class="nav-icon" data-icon-slot="git-commit"></span>
+          <span class="nav-label">Audit Replay</span>
+        </button>
+        <button type="button" class="nav-item" data-page="reports" id="navBtn-reports">
+          <span class="nav-icon" data-icon-slot="download"></span>
+          <span class="nav-label">Report &amp; Export</span>
+        </button>
+        <button type="button" class="nav-item" data-page="settings" id="navBtn-settings">
+          <span class="nav-icon" data-icon-slot="sliders"></span>
+          <span class="nav-label">Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button type="button" id="helpSupportBtn" class="nav-item nav-item-subtle">
+          <span class="nav-icon" data-icon-slot="help-circle"></span>
+          <span class="nav-label">Help &amp; Support</span>
+        </button>
+        <button type="button" id="operatorProfileBtn" class="sidebar-profile-card">
+          <span class="profile-avatar" aria-hidden="true">OP</span>
+          <span class="profile-meta">
+            <span class="profile-name">Research Operator</span>
+            <span id="sidebarStatusSub" class="profile-role">System ready</span>
+          </span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Mobile/Tablet Sidebar Scrim -->
+    <div id="sidebarBackdrop" class="sidebar-backdrop" hidden></div>
+
+    <!-- ===================================================================
+         PURE WHITE MAIN SHELL (PERSISTENT TOP BAR + PAGE WORKSPACE)
+    =================================================================== -->
+    <div class="app-main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="mobileMenuBtn" class="icon-btn mobile-menu-btn" aria-label="Open navigation menu" aria-expanded="false">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+          </button>
+
+          <!-- Global Search across Manuscripts, Sources, Claims & Findings -->
+          <div class="global-search-wrap">
+            <label class="global-search-box" for="globalSearchInput">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+              <input type="search" id="globalSearchInput" name="global_search" class="global-search-input" placeholder="Search manuscripts, sources, claims, findings..." aria-label="Search manuscripts, sources, claims, and findings" autocomplete="off" />
+            </label>
+            <div id="globalSearchResults" class="topbar-popover search-popover" role="listbox" hidden inert></div>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <!-- Live Inspection Status Chip -->
+          <div id="agentStatePill" class="topbar-status-chip" data-status="IDLE" aria-live="polite">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="stateStatusLabel">Ready</span>
+          </div>
+
+          <!-- Contextual Page Primary Action -->
+          <div id="topbarContextActions" class="topbar-context-actions">
+            <button type="button" id="topbarUploadBtn" class="btn btn-primary btn-sm">Upload Manuscript</button>
+          </div>
+
+          <!-- Notifications Popover -->
+          <div class="popover-anchor">
+            <button type="button" id="notificationsBtn" class="icon-btn" aria-label="Notifications" aria-expanded="false" aria-haspopup="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path>
+                <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
+              </svg>
+              <span id="notificationsBadge" class="notif-dot" hidden></span>
+            </button>
+            <div id="notificationsPopover" class="topbar-popover notif-popover" role="dialog" aria-label="Notifications" hidden inert></div>
+          </div>
+
+          <!-- Operator Menu Button -->
+          <button type="button" id="topbarProfileBtn" class="topbar-user-btn" aria-label="System status and operator settings" title="Settings & System Status">
+            <span>OP</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Interrupt / Tombstone Receipt Banner (when Emergency Kill or Halt occurs) -->
+      <section id="tombstoneBannerSection" class="tombstone-banner-wrap" hidden inert aria-live="assertive"></section>
+
+      <!-- Toast Container -->
+      <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+      <!-- Main Pure White Content Canvas (10 Pages) -->
+      <main id="workspaceMain" class="workspace-main">
+        <section id="page-mission" class="workspace-page" data-page="mission"></section>
+        <section id="page-library" class="workspace-page" data-page="library" hidden inert></section>
+        <section id="page-upload" class="workspace-page" data-page="upload" hidden inert></section>
+        <section id="page-investigations" class="workspace-page" data-page="investigations" hidden inert></section>
+        <section id="page-quarantine" class="workspace-page" data-page="quarantine" hidden inert></section>
+        <section id="page-atlas" class="workspace-page" data-page="atlas" hidden inert></section>
+        <section id="page-chain" class="workspace-page" data-page="chain" hidden inert></section>
+        <section id="page-replay" class="workspace-page" data-page="replay" hidden inert></section>
+        <section id="page-reports" class="workspace-page" data-page="reports" hidden inert></section>
+        <section id="page-settings" class="workspace-page" data-page="settings" hidden inert></section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-Over Inspection / Help / Security Confirmation Drawers & Dialog -->
+  <div id="drawerBackdrop" class="drawer-backdrop" hidden></div>
+  <aside id="forensicsDrawer" class="slide-drawer" role="dialog" aria-modal="true" aria-label="Record details" hidden inert></aside>
+  <aside id="helpDrawer" class="slide-drawer" role="dialog" aria-modal="true" aria-label="Help and documentation" hidden inert></aside>
+  <div id="confirmDialog" class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirmDialogTitle" hidden inert></div>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
